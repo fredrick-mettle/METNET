@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Payment Status</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .hidden-view { display: none !important; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spinner { animation: spin 1s linear infinite; }
+  </style>
+</head>
+<body class="bg-white text-black min-h-screen font-sans antialiased">
+  <main class="max-w-md mx-auto px-4 py-8">
+
+    <section id="statePending" class="text-center">
+      <div class="mx-auto h-12 w-12 rounded-full border-4 border-black border-t-transparent spinner" aria-hidden="true"></div>
+      <h1 class="text-2xl font-extrabold mt-5">Waiting for your approval</h1>
+      <p class="text-sm text-neutral-700 mt-2">Approve the payment prompt on your phone. This page updates automatically.</p>
+      <p id="pendingNote" class="text-xs text-neutral-500 mt-4"></p>
+    </section>
+
+    <section id="stateSuccess" class="hidden-view text-center">
+      <p class="text-5xl" aria-hidden="true">✓</p>
+      <h1 class="text-2xl font-extrabold mt-2">Payment successful</h1>
+      <p id="planLine" class="text-sm text-neutral-700 mt-1"></p>
+
+      <div class="mt-6 rounded-2xl border-4 border-black p-5">
+        <p class="text-xs font-semibold uppercase tracking-widest text-neutral-600">Your voucher code</p>
+        <p id="voucherCode" class="mt-2 text-4xl font-mono font-extrabold tracking-widest break-all">—</p>
+        <button id="copyBtn" type="button" class="mt-3 text-sm font-semibold underline underline-offset-4 focus:outline-none">Copy code</button>
+        <p class="text-xs text-neutral-600 mt-3">Keep this code. If your device disconnects or you switch phones, enter it on the portal to reconnect.</p>
+      </div>
+
+      <div class="mt-5 text-left rounded-xl bg-neutral-100 px-4 py-3">
+        <p class="text-xs font-semibold uppercase tracking-widest text-neutral-600">Access expires</p>
+        <p id="expiresAt" class="font-bold mt-1">—</p>
+      </div>
+
+      <p id="activatingNote" class="hidden-view text-sm text-neutral-700 mt-4">Activating your connection…</p>
+
+      <a id="startBtn" href="https://www.google.com"
+         class="inline-block mt-6 w-full rounded-xl bg-black text-white font-bold py-4 text-lg focus:outline-none focus:ring-4 focus:ring-neutral-400">
+        Start Browsing
+      </a>
+    </section>
+
+    <section id="stateFailed" class="hidden-view text-center">
+      <p class="text-5xl" aria-hidden="true">!</p>
+      <h1 class="text-2xl font-extrabold mt-2" id="failedTitle">Payment not completed</h1>
+      <p id="failedText" class="text-sm text-neutral-700 mt-2">The payment was cancelled or declined. No money was taken.</p>
+      <a href="/index.html" class="inline-block mt-6 w-full rounded-xl border-2 border-black font-bold py-4 text-lg">Try again</a>
+      <p id="refText" class="text-xs text-neutral-500 mt-4"></p>
+    </section>
+
+  </main>
+
+  <script>
+  (function () {
+    'use strict';
+    var $ = function (id) { return document.getElementById(id); };
+    var POLL_MS = 3000;
+    var MAX_POLLS = 80; // about 4 minutes
+    var polls = 0;
+
+    var params = new URLSearchParams(window.location.search);
+    var reference = params.get('reference') || sessionStorage.getItem('lastReference') || '';
+    var forcedState = params.get('state');
+
+    function show(id) {
+      ['statePending', 'stateSuccess', 'stateFailed'].forEach(function (s) {
+        $(s).classList.toggle('hidden-view', s !== id);
+      });
+    }
+
+    function showFailed(title, text) {
+      $('failedTitle').textContent = title;
+      $('failedText').textContent = text;
+      if (reference) $('refText').textContent = 'Reference: ' + reference;
+      show('stateFailed');
+    }
+
+    function renderSuccess(r) {
+      show('stateSuccess');
+      $('planLine').textContent = r.planName + ' · ' + r.amountLabel + ' · Unlimited data';
+      $('voucherCode').textContent = r.voucherCode;
+      $('expiresAt').textContent = new Date(r.expiresAt).toLocaleString('en-GH', { dateStyle: 'full', timeStyle: 'short' });
+      $('startBtn').href = r.startBrowsingUrl || 'https://www.google.com';
+      if (!r.online) $('activatingNote').classList.remove('hidden-view');
+    }
+
+    $('copyBtn').addEventListener('click', function () {
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText($('voucherCode').textContent).then(function () {
+          $('copyBtn').textContent = 'Copied!';
+        });
+      }
+    });
+
+    async function poll() {
+      if (!reference) {
+        showFailed('Payment not found', 'We could not find a payment reference. If you were charged, contact the network operator.');
+        return;
+      }
+      if (forcedState === 'failed') {
+        showFailed('Payment not completed', 'The payment was cancelled or declined. No money was taken.');
+        return;
+      }
+      try {
+        var res = await fetch('/api/pay/receipt?reference=' + encodeURIComponent(reference));
+        var r = await res.json();
+        if (!res.ok) throw new Error(r.error || 'Lookup failed');
+
+        if (r.status === 'success' && r.voucherCode) {
+          sessionStorage.removeItem('lastReference');
+          renderSuccess(r);
+          return;
+        }
+        if (r.status === 'failed') {
+          showFailed('Payment not completed', 'The payment was cancelled or declined. No money was taken.');
+          return;
+        }
+      } catch (err) {
+        $('pendingNote').textContent = 'Having trouble reaching the server. Retrying…';
+      }
+
+      polls += 1;
+      if (polls >= MAX_POLLS) {
+        showFailed(
+          'Still waiting for confirmation',
+          'We have not received confirmation yet. If money left your account, your access will activate automatically. Keep this reference for support.'
+        );
+        return;
+      }
+      if (polls > 5) $('pendingNote').textContent = 'Still waiting. This can take up to a minute after approval.';
+      setTimeout(poll, POLL_MS);
+    }
+
+    show('statePending');
+    poll();
+  })();
+  </script>
+</body>
+</html>
