@@ -115,7 +115,8 @@ Update with `git pull && npm ci --omit=dev && pm2 restart metnet-portal`.
 ## Admin dashboard
 
 Open `/admin` on the portal. It shows sales totals, sales by plan, transactions and vouchers, and lets
-you revoke a voucher. Sign-in uses HTTP Basic auth with `ADMIN_USER` and `ADMIN_PASSWORD` from `.env`.
+you revoke a voucher. Sign in with `ADMIN_USER` and `ADMIN_PASSWORD` from `.env`. The browser receives a session token that
+expires after 12 hours (or on sign out). Tokens are held in memory, so restarting the server signs everyone out.
 
 - Leave `ADMIN_PASSWORD` empty to disable the dashboard.
 - Failed sign-ins are limited to 10 per IP per 15 minutes.

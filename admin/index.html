@@ -20,11 +20,37 @@
         <p class="text-xs uppercase tracking-widest text-neutral-400">Admin</p>
         <h1 class="text-lg font-bold">Wi-Fi Portal Dashboard</h1>
       </div>
-      <button id="refreshBtn" type="button" class="rounded-lg border border-white px-3 py-2 text-sm font-semibold focus:outline-none focus:ring-4 focus:ring-neutral-500">Refresh</button>
+      <div class="flex gap-2">
+        <button id="refreshBtn" type="button" class="hidden rounded-lg border border-white px-3 py-2 text-sm font-semibold focus:outline-none focus:ring-4 focus:ring-neutral-500">Refresh</button>
+        <button id="signOutBtn" type="button" class="hidden rounded-lg border border-white px-3 py-2 text-sm font-semibold focus:outline-none focus:ring-4 focus:ring-neutral-500">Sign out</button>
+      </div>
     </div>
   </header>
 
-  <main class="max-w-6xl mx-auto px-4 py-6 space-y-6">
+  <!-- Sign-in -->
+  <main id="loginView" class="max-w-sm mx-auto px-4 py-12">
+    <div class="card">
+      <h2 class="text-lg font-extrabold">Sign in</h2>
+      <p class="text-sm text-neutral-600 mt-1">Enter the admin username and password.</p>
+      <form id="loginForm" class="mt-5 space-y-4" novalidate>
+        <div>
+          <label for="username" class="block text-sm font-semibold">Username</label>
+          <input id="username" name="username" type="text" autocomplete="username" autocapitalize="off" spellcheck="false"
+                 class="mt-1 w-full rounded-lg border-2 border-black px-3 py-2 text-base focus:outline-none focus:ring-4 focus:ring-neutral-300" required />
+        </div>
+        <div>
+          <label for="password" class="block text-sm font-semibold">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password"
+                 class="mt-1 w-full rounded-lg border-2 border-black px-3 py-2 text-base focus:outline-none focus:ring-4 focus:ring-neutral-300" required />
+        </div>
+        <p id="loginError" class="text-sm font-semibold text-red-700 min-h-[1.25rem]" role="alert"></p>
+        <button id="loginBtn" type="submit" class="w-full rounded-xl bg-black text-white font-bold py-3 focus:outline-none focus:ring-4 focus:ring-neutral-400 disabled:opacity-50">Sign in</button>
+      </form>
+    </div>
+  </main>
+
+  <!-- Dashboard -->
+  <main id="dashView" class="hidden-view max-w-6xl mx-auto px-4 py-6 space-y-6">
 
     <div id="alert" role="alert" class="hidden rounded-lg border-2 border-black bg-white px-4 py-3 text-sm font-medium"></div>
 
@@ -76,6 +102,7 @@
   (function () {
     'use strict';
 
+    var TOKEN_KEY = 'adminSessionToken';
     var PAGE = 50;
     var FILTERS = {
       transactions: [['all', 'All'], ['success', 'Paid'], ['pending', 'Pending'], ['failed', 'Failed']],
@@ -95,16 +122,47 @@
       box.classList.remove('hidden');
     }
 
-    async function getJson(url, options) {
-      var res = await fetch(url, Object.assign({ credentials: 'same-origin', headers: { Accept: 'application/json' } }, options || {}));
+    /* ── Session ── */
+
+    function token() { return sessionStorage.getItem(TOKEN_KEY); }
+
+    function showLogin(message) {
+      $('dashView').classList.add('hidden-view');
+      $('loginView').classList.remove('hidden-view');
+      $('signOutBtn').classList.add('hidden');
+      $('refreshBtn').classList.add('hidden');
+      $('loginError').textContent = message || '';
+    }
+
+    function showDashboard() {
+      $('loginView').classList.add('hidden-view');
+      $('dashView').classList.remove('hidden-view');
+      $('signOutBtn').classList.remove('hidden');
+      $('refreshBtn').classList.remove('hidden');
+    }
+
+    /* Every API call goes through here. A 401 means the session ended, so return to sign-in. */
+    async function api(url, options) {
+      var headers = { Accept: 'application/json' };
+      if (options && options.body) headers['Content-Type'] = 'application/json';
+      if (token() && url.indexOf('/admin/api/login') === -1) headers.Authorization = 'Bearer ' + token();
+
+      var res = await fetch(url, Object.assign({ headers: headers, credentials: 'same-origin' }, options || {}));
       var data = {};
       try { data = await res.json(); } catch (_) { /* non-JSON */ }
-      if (res.status === 401) throw new Error('Sign-in required. Reload the page and enter your admin credentials.');
+
+      if (res.status === 401 && url.indexOf('/admin/api/login') === -1) {
+        sessionStorage.removeItem(TOKEN_KEY);
+        var expired = new Error('Your session has expired. Please sign in again.');
+        expired.signedOut = true;
+        throw expired;
+      }
       if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
       return data;
     }
 
-    /* Every value goes in through textContent, so stored data can never inject markup. */
+    /* ── Rendering helpers. Values go in through textContent, so stored data cannot inject markup. ── */
+
     function cell(text, extraClass) {
       var td = document.createElement('td');
       td.className = 'py-2 pr-3 whitespace-nowrap ' + (extraClass || '');
@@ -128,7 +186,7 @@
     }
 
     async function loadStats() {
-      var s = await getJson('/admin/api/stats');
+      var s = await api('/admin/api/stats');
       $('kRevenue').textContent = fmtGhs(s.totals.revenuePesewas);
       $('kRevenueToday').textContent = fmtGhs(s.totals.revenueTodayPesewas);
       $('kPaidToday').textContent = String(s.totals.paidTodayCount);
@@ -160,10 +218,9 @@
       $('tableHead').appendChild(tr);
     }
 
-    function renderTransactions(rows, reset) {
+    function renderTransactions(rows) {
       setHead(['Time', 'Reference', 'Plan', 'Phone', 'Amount', 'Status', 'Voucher']);
       var body = $('tableBody');
-      if (reset) body.innerHTML = '';
       rows.forEach(function (r) {
         var tr = document.createElement('tr');
         tr.className = 'border-t';
@@ -178,10 +235,9 @@
       });
     }
 
-    function renderVouchers(rows, reset) {
+    function renderVouchers(rows) {
       setHead(['Code', 'Plan', 'State', 'Expires', 'Last device', 'Phone', 'Action']);
       var body = $('tableBody');
-      if (reset) body.innerHTML = '';
       rows.forEach(function (v) {
         var tr = document.createElement('tr');
         tr.className = 'border-t';
@@ -207,13 +263,17 @@
     }
 
     async function loadTable(reset) {
-      if (reset) { state.offset = 0; $('tableBody').innerHTML = '<tr><td class="py-3 text-neutral-600">Loading…</td></tr>'; }
+      if (reset) {
+        state.offset = 0;
+        $('tableBody').innerHTML = '<tr><td class="py-3 text-neutral-600" colspan="7">Loading…</td></tr>';
+      }
       var url = '/admin/api/' + state.tab + '?filter=' + encodeURIComponent(state.filter) +
                 '&limit=' + PAGE + '&offset=' + state.offset;
-      var data = await getJson(url);
+      var data = await api(url);
       if (reset) $('tableBody').innerHTML = '';
-      if (state.tab === 'transactions') renderTransactions(data.rows, false);
-      else renderVouchers(data.rows, false);
+
+      if (state.tab === 'transactions') renderTransactions(data.rows);
+      else renderVouchers(data.rows);
 
       if (reset && data.rows.length === 0) {
         $('tableBody').innerHTML = '<tr><td class="py-3 text-neutral-600" colspan="7">Nothing to show yet.</td></tr>';
@@ -250,32 +310,85 @@
       var ok = confirm('Revoke voucher ' + code + '?\n\nIt can no longer be used to reconnect. A device that is already online stays connected until its time runs out.');
       if (!ok) return;
       try {
-        await getJson('/admin/api/vouchers/' + encodeURIComponent(code) + '/revoke', { method: 'POST' });
+        await api('/admin/api/vouchers/' + encodeURIComponent(code) + '/revoke', { method: 'POST' });
         alertMsg('Voucher ' + code + ' revoked.');
         await refresh();
       } catch (err) {
+        if (err.signedOut) return handleSignedOut(err);
         alertMsg(err.message);
       }
     }
 
+    function handleSignedOut(err) {
+      showLogin(err.message);
+    }
+
     async function refresh() {
+      if (!token()) return showLogin();
       alertMsg('');
       try {
         await Promise.all([loadStats(), loadTable(true)]);
       } catch (err) {
+        if (err.signedOut) return handleSignedOut(err);
         alertMsg(err.message);
       }
     }
 
-    $('tabTx').addEventListener('click', function () { showTab('transactions'); });
-    $('tabVouchers').addEventListener('click', function () { showTab('vouchers'); });
-    $('filter').addEventListener('change', function (e) { state.filter = e.target.value; loadTable(true).catch(function (err) { alertMsg(err.message); }); });
-    $('refreshBtn').addEventListener('click', refresh);
-    $('moreBtn').addEventListener('click', function () {
-      loadTable(false).catch(function (err) { alertMsg(err.message); });
+    /* ── Events ── */
+
+    $('loginForm').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      $('loginError').textContent = '';
+      var btn = $('loginBtn');
+      btn.disabled = true;
+      btn.textContent = 'Signing in…';
+      try {
+        var data = await api('/admin/api/login', {
+          method: 'POST',
+          body: JSON.stringify({ username: $('username').value.trim(), password: $('password').value })
+        });
+        sessionStorage.setItem(TOKEN_KEY, data.token);
+        $('password').value = '';
+        showDashboard();
+        showTab('transactions');
+      } catch (err) {
+        $('loginError').textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sign in';
+      }
     });
 
-    showTab('transactions');
+    $('signOutBtn').addEventListener('click', async function () {
+      try { await api('/admin/api/logout', { method: 'POST' }); } catch (_) { /* session may already be gone */ }
+      sessionStorage.removeItem(TOKEN_KEY);
+      showLogin('You have been signed out.');
+    });
+
+    $('tabTx').addEventListener('click', function () { showTab('transactions'); });
+    $('tabVouchers').addEventListener('click', function () { showTab('vouchers'); });
+    $('filter').addEventListener('change', function (e) {
+      state.filter = e.target.value;
+      loadTable(true).catch(function (err) {
+        if (err.signedOut) return handleSignedOut(err);
+        alertMsg(err.message);
+      });
+    });
+    $('refreshBtn').addEventListener('click', refresh);
+    $('moreBtn').addEventListener('click', function () {
+      loadTable(false).catch(function (err) {
+        if (err.signedOut) return handleSignedOut(err);
+        alertMsg(err.message);
+      });
+    });
+
+    /* ── Start ── */
+    if (token()) {
+      showDashboard();
+      showTab('transactions');
+    } else {
+      showLogin();
+    }
   })();
   </script>
 </body>

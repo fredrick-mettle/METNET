@@ -326,19 +326,27 @@ test('signature helper rejects malformed signatures', () => {
 /* ───────────────────────── Admin dashboard ───────────────────────── */
 // The sign-in rate-limit test is intentionally last: it exhausts the failed-attempt budget.
 
-const adminAuth = 'Basic ' + Buffer.from('admin:test-admin-pass-123').toString('base64');
+let adminAuth = null;
 
-test('admin dashboard requires credentials', async () => {
-  const res = await request('GET', '/admin/');
-  assert.equal(res.status, 401);
-  assert.match(res.headers['www-authenticate'], /Basic/);
-});
-
-test('admin page and stats load with valid credentials', async () => {
-  await buyAndGetVoucher('1h');
-  const page = await request('GET', '/admin/', { headers: { Authorization: adminAuth } });
+test('admin page is public but its API requires a session', async () => {
+  const page = await request('GET', '/admin/');
   assert.equal(page.status, 200);
   assert.match(page.raw, /Wi-Fi Portal Dashboard/);
+  const api = await request('GET', '/admin/api/stats');
+  assert.equal(api.status, 401);
+});
+
+test('admin login rejects wrong credentials and issues a token for correct ones', async () => {
+  const bad = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'wrong' } });
+  assert.equal(bad.status, 401);
+  const good = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'test-admin-pass-123' } });
+  assert.equal(good.status, 200);
+  assert.match(good.json.token, /^[0-9a-f]{64}$/);
+  adminAuth = `Bearer ${good.json.token}`;
+});
+
+test('admin stats load with a session token', async () => {
+  await buyAndGetVoucher('1h');
   const stats = await request('GET', '/admin/api/stats', { headers: { Authorization: adminAuth } });
   assert.equal(stats.status, 200);
   assert.ok(stats.json.totals.paidCount >= 1);
@@ -371,11 +379,19 @@ test('admin can revoke a voucher, and it cannot be revoked twice', async () => {
   assert.equal(bad.status, 400);
 });
 
+test('logout ends the session token', async () => {
+  const out = await request('POST', '/admin/api/logout', { headers: { Authorization: adminAuth } });
+  assert.equal(out.status, 200);
+  const after = await request('GET', '/admin/api/stats', { headers: { Authorization: adminAuth } });
+  assert.equal(after.status, 401);
+  const good = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'test-admin-pass-123' } });
+  adminAuth = `Bearer ${good.json.token}`;
+});
+
 test('admin sign-in is rate limited after repeated failures', async () => {
-  const wrong = 'Basic ' + Buffer.from('admin:wrong-password').toString('base64');
   let last;
   for (let i = 0; i < 12; i += 1) {
-    last = await request('GET', '/admin/', { headers: { Authorization: wrong } });
+    last = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'wrong-password' } });
     if (last.status === 429) break;
   }
   assert.equal(last.status, 429);

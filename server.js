@@ -179,26 +179,45 @@ function safeEqual(a, b) {
 }
 
 /** HTTP Basic auth for the dashboard. Disabled entirely when ADMIN_PASSWORD is empty. */
-function adminAuth(req, res, next) {
-  if (!config.admin.password) {
-    return res.status(503).type('text/plain').send('Admin dashboard is disabled. Set ADMIN_PASSWORD in .env and restart.');
-  }
-  const match = /^Basic (.+)$/.exec(req.get('authorization') || '');
-  if (match) {
-    const decoded = Buffer.from(match[1], 'base64').toString('utf8');
-    const idx = decoded.indexOf(':');
-    const user = idx === -1 ? '' : decoded.slice(0, idx);
-    const pass = idx === -1 ? '' : decoded.slice(idx + 1);
-    // Evaluate both checks without short-circuiting so timing does not reveal which failed.
-    const userOk = safeEqual(user, config.admin.user);
-    const passOk = safeEqual(pass, config.admin.password);
-    if (userOk && passOk) return next();
-  }
-  res.set('WWW-Authenticate', 'Basic realm="METNET Admin", charset="UTF-8"');
-  return res.status(401).type('text/plain').send('Authentication required');
+const ADMIN_SESSION_MS = 12 * 60 * 60 * 1000;
+const adminSessions = new Map(); // token -> expiry timestamp (ms), held in memory
+
+function checkAdminCredentials(username, password) {
+  if (!config.admin.password) return false;
+  // Evaluate both checks without short-circuiting so timing does not reveal which failed.
+  const userOk = safeEqual(username, config.admin.user);
+  const passOk = safeEqual(password, config.admin.password);
+  return userOk && passOk;
 }
 
-// Only failed sign-ins count, so the dashboard's own requests never get throttled.
+function issueAdminToken() {
+  const now = Date.now();
+  for (const [token, expiry] of adminSessions) {
+    if (expiry < now) adminSessions.delete(token);
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  adminSessions.set(token, now + ADMIN_SESSION_MS);
+  return token;
+}
+
+function bearerToken(req) {
+  const m = /^Bearer ([0-9a-f]{64})$/.exec(req.get('authorization') || '');
+  return m ? m[1] : null;
+}
+
+/** Requires a valid session token for the dashboard API. Tokens expire after 12 hours. */
+function adminAuth(req, res, next) {
+  if (!config.admin.password) {
+    return res.status(503).json({ error: 'Admin dashboard is disabled. Set ADMIN_PASSWORD in .env and restart.' });
+  }
+  const token = bearerToken(req);
+  const expiry = token ? adminSessions.get(token) : undefined;
+  if (expiry && expiry > Date.now()) return next();
+  if (token) adminSessions.delete(token);
+  return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+}
+
+// Only failed sign-ins count, so a signed-in dashboard never gets throttled.
 const adminAuthLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
@@ -226,9 +245,28 @@ function nz(value) {
 
 function createAdminRouter() {
   const router = express.Router();
-  router.use(adminAuthLimiter, adminAuth);
 
+  // The page holds no data; every /api route below requires a valid session token.
   router.get('/', (req, res) => res.sendFile(path.join(ADMIN_DIR, 'index.html')));
+
+  router.post('/api/login', adminAuthLimiter, (req, res) => {
+    if (!config.admin.password) {
+      return res.status(503).json({ error: 'Admin dashboard is disabled.' });
+    }
+    const { username, password } = req.body || {};
+    if (!checkAdminCredentials(String(username || ''), String(password || ''))) {
+      return res.status(401).json({ error: 'Incorrect username or password.' });
+    }
+    return res.json({ token: issueAdminToken(), expiresInHours: ADMIN_SESSION_MS / 3600000 });
+  });
+
+  router.use(adminAuth);
+
+  router.post('/api/logout', (req, res) => {
+    const token = bearerToken(req);
+    if (token) adminSessions.delete(token);
+    res.json({ ok: true });
+  });
 
   router.get('/api/stats', (req, res) => {
     const { totals, vouchers, byPlan } = db.getDashboardStats();
