@@ -112,6 +112,18 @@ sudo certbot --nginx -d portal.yourdomain.com --redirect
 Set the Paystack webhook URL to `https://portal.yourdomain.com/api/pay/webhook`.
 Update with `git pull && npm ci --omit=dev && pm2 restart metnet-portal`.
 
+## Admin dashboard
+
+Open `/admin` on the portal. It shows sales totals, sales by plan, transactions and vouchers, and lets
+you revoke a voucher. Sign-in uses HTTP Basic auth with `ADMIN_USER` and `ADMIN_PASSWORD` from `.env`.
+
+- Leave `ADMIN_PASSWORD` empty to disable the dashboard.
+- Failed sign-ins are limited to 10 per IP per 15 minutes.
+- Phone numbers are masked in the dashboard.
+- Revoking a voucher stops it from reconnecting. A device already online stays connected until its
+  time runs out.
+- Serve `/admin` over HTTPS only (the Nginx setup above does this once certbot is run).
+
 ## Security notes
 
 - `/api/voucher/login`: 10 attempts per IP per 15 minutes. `/api/pay/initialize`: 30 per IP per 10 minutes.

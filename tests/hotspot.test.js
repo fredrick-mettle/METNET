@@ -7,6 +7,7 @@ process.env.BASE_URL = 'http://portal.test';
 process.env.ROUTER_TYPE = 'mock';
 process.env.DB_PATH = ':memory:';
 process.env.NODE_ENV = 'test';
+process.env.ADMIN_PASSWORD = 'test-admin-pass-123';
 
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -320,4 +321,62 @@ test('signature helper rejects malformed signatures', () => {
   assert.equal(paystack.isValidWebhookSignature(raw, sign(raw)), true);
   assert.equal(paystack.isValidWebhookSignature(raw, 'short'), false);
   assert.equal(paystack.isValidWebhookSignature(undefined, sign(raw)), false);
+});
+
+/* ───────────────────────── Admin dashboard ───────────────────────── */
+// The sign-in rate-limit test is intentionally last: it exhausts the failed-attempt budget.
+
+const adminAuth = 'Basic ' + Buffer.from('admin:test-admin-pass-123').toString('base64');
+
+test('admin dashboard requires credentials', async () => {
+  const res = await request('GET', '/admin/');
+  assert.equal(res.status, 401);
+  assert.match(res.headers['www-authenticate'], /Basic/);
+});
+
+test('admin page and stats load with valid credentials', async () => {
+  await buyAndGetVoucher('1h');
+  const page = await request('GET', '/admin/', { headers: { Authorization: adminAuth } });
+  assert.equal(page.status, 200);
+  assert.match(page.raw, /Wi-Fi Portal Dashboard/);
+  const stats = await request('GET', '/admin/api/stats', { headers: { Authorization: adminAuth } });
+  assert.equal(stats.status, 200);
+  assert.ok(stats.json.totals.paidCount >= 1);
+  assert.ok(stats.json.totals.revenuePesewas >= 200);
+  assert.ok(stats.json.vouchers.active >= 1);
+  assert.equal(stats.json.byPlan.length, 5);
+});
+
+test('admin transaction list filters by status and masks phone numbers', async () => {
+  const res = await request('GET', '/admin/api/transactions?filter=success', { headers: { Authorization: adminAuth } });
+  assert.equal(res.status, 200);
+  assert.ok(res.json.rows.length >= 1);
+  assert.ok(res.json.rows.every((r) => r.status === 'success'));
+  assert.ok(res.json.rows.every((r) => r.phone.includes('****') && !r.phone.includes('0244123456')));
+});
+
+test('admin can revoke a voucher, and it cannot be revoked twice', async () => {
+  const voucher = await buyAndGetVoucher('1h');
+  const revoke = await request('POST', `/admin/api/vouchers/${voucher.code}/revoke`, { headers: { Authorization: adminAuth } });
+  assert.equal(revoke.status, 200);
+  assert.equal(db.getVoucherByCode(voucher.code).status, 'revoked');
+
+  const list = await request('GET', '/admin/api/vouchers?filter=revoked', { headers: { Authorization: adminAuth } });
+  assert.ok(list.json.rows.some((r) => r.code === voucher.code && r.state === 'revoked'));
+
+  const again = await request('POST', `/admin/api/vouchers/${voucher.code}/revoke`, { headers: { Authorization: adminAuth } });
+  assert.equal(again.status, 404);
+
+  const bad = await request('POST', '/admin/api/vouchers/not-a-code/revoke', { headers: { Authorization: adminAuth } });
+  assert.equal(bad.status, 400);
+});
+
+test('admin sign-in is rate limited after repeated failures', async () => {
+  const wrong = 'Basic ' + Buffer.from('admin:wrong-password').toString('base64');
+  let last;
+  for (let i = 0; i < 12; i += 1) {
+    last = await request('GET', '/admin/', { headers: { Authorization: wrong } });
+    if (last.status === 429) break;
+  }
+  assert.equal(last.status, 429);
 });

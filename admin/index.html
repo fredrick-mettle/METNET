@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Admin · Wi-Fi Portal</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .card { background: #fff; border: 1px solid #d4d4d4; border-radius: 0.75rem; padding: 1rem; }
+    .tab-btn[aria-selected="true"] { background: #000; color: #fff; }
+    .hidden-view { display: none !important; }
+  </style>
+</head>
+<body class="bg-neutral-100 text-neutral-900 min-h-screen font-sans antialiased">
+
+  <header class="bg-black text-white">
+    <div class="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between gap-4">
+      <div>
+        <p class="text-xs uppercase tracking-widest text-neutral-400">Admin</p>
+        <h1 class="text-lg font-bold">Wi-Fi Portal Dashboard</h1>
+      </div>
+      <button id="refreshBtn" type="button" class="rounded-lg border border-white px-3 py-2 text-sm font-semibold focus:outline-none focus:ring-4 focus:ring-neutral-500">Refresh</button>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-4 py-6 space-y-6">
+
+    <div id="alert" role="alert" class="hidden rounded-lg border-2 border-black bg-white px-4 py-3 text-sm font-medium"></div>
+
+    <section aria-label="Key figures" class="grid grid-cols-2 md:grid-cols-3 gap-3">
+      <div class="card"><p class="text-xs uppercase tracking-wide text-neutral-600">Revenue (all time)</p><p id="kRevenue" class="text-2xl font-extrabold mt-1">—</p></div>
+      <div class="card"><p class="text-xs uppercase tracking-wide text-neutral-600">Revenue today</p><p id="kRevenueToday" class="text-2xl font-extrabold mt-1">—</p></div>
+      <div class="card"><p class="text-xs uppercase tracking-wide text-neutral-600">Paid today</p><p id="kPaidToday" class="text-2xl font-extrabold mt-1">—</p></div>
+      <div class="card"><p class="text-xs uppercase tracking-wide text-neutral-600">Active vouchers</p><p id="kActive" class="text-2xl font-extrabold mt-1">—</p></div>
+      <div class="card"><p class="text-xs uppercase tracking-wide text-neutral-600">Pending payments</p><p id="kPending" class="text-2xl font-extrabold mt-1">—</p></div>
+      <div class="card"><p class="text-xs uppercase tracking-wide text-neutral-600">Failed payments</p><p id="kFailed" class="text-2xl font-extrabold mt-1">—</p></div>
+    </section>
+
+    <section class="card overflow-x-auto">
+      <h2 class="text-sm font-bold uppercase tracking-wide mb-3">Sales by plan</h2>
+      <table class="w-full text-sm">
+        <thead class="text-left text-xs uppercase text-neutral-600">
+          <tr><th class="py-2 pr-3">Plan</th><th class="py-2 pr-3">Sold</th><th class="py-2">Revenue</th></tr>
+        </thead>
+        <tbody id="planRows"><tr><td class="py-2 text-neutral-600" colspan="3">Loading…</td></tr></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div role="tablist" aria-label="Records" class="grid grid-cols-2 gap-2 p-1 rounded-xl border-2 border-black">
+          <button id="tabTx" role="tab" aria-selected="true" class="tab-btn rounded-lg px-4 py-2 font-bold text-sm">Transactions</button>
+          <button id="tabVouchers" role="tab" aria-selected="false" class="tab-btn rounded-lg px-4 py-2 font-bold text-sm">Vouchers</button>
+        </div>
+        <label class="text-sm font-semibold">Show
+          <select id="filter" class="ml-2 rounded-lg border-2 border-black px-3 py-2 text-sm"></select>
+        </label>
+      </div>
+
+      <p id="hint" class="text-xs text-neutral-600 mt-3"></p>
+      <div class="overflow-x-auto mt-3">
+        <table class="w-full text-sm">
+          <thead id="tableHead" class="text-left text-xs uppercase text-neutral-600 border-b"></thead>
+          <tbody id="tableBody"><tr><td class="py-3 text-neutral-600">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="mt-4 text-center">
+        <button id="moreBtn" type="button" class="hidden rounded-lg border-2 border-black px-4 py-2 text-sm font-bold">Load more</button>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+  (function () {
+    'use strict';
+
+    var PAGE = 50;
+    var FILTERS = {
+      transactions: [['all', 'All'], ['success', 'Paid'], ['pending', 'Pending'], ['failed', 'Failed']],
+      vouchers: [['all', 'All'], ['active', 'Active'], ['expired', 'Expired'], ['revoked', 'Revoked']]
+    };
+    var state = { tab: 'transactions', filter: 'all', offset: 0 };
+
+    var $ = function (id) { return document.getElementById(id); };
+
+    function fmtGhs(pesewas) { return 'GHS ' + (Number(pesewas || 0) / 100).toFixed(2); }
+    function fmtDate(s) { return s ? new Date(s).toLocaleString('en-GH', { dateStyle: 'medium', timeStyle: 'short' }) : '—'; }
+
+    function alertMsg(text) {
+      var box = $('alert');
+      if (!text) { box.classList.add('hidden'); return; }
+      box.textContent = text;
+      box.classList.remove('hidden');
+    }
+
+    async function getJson(url, options) {
+      var res = await fetch(url, Object.assign({ credentials: 'same-origin', headers: { Accept: 'application/json' } }, options || {}));
+      var data = {};
+      try { data = await res.json(); } catch (_) { /* non-JSON */ }
+      if (res.status === 401) throw new Error('Sign-in required. Reload the page and enter your admin credentials.');
+      if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
+      return data;
+    }
+
+    /* Every value goes in through textContent, so stored data can never inject markup. */
+    function cell(text, extraClass) {
+      var td = document.createElement('td');
+      td.className = 'py-2 pr-3 whitespace-nowrap ' + (extraClass || '');
+      td.textContent = (text === null || text === undefined || text === '') ? '—' : String(text);
+      return td;
+    }
+
+    var BADGE = {
+      success: 'bg-green-100 text-green-900', active: 'bg-green-100 text-green-900',
+      pending: 'bg-amber-100 text-amber-900', expired: 'bg-neutral-200 text-neutral-800',
+      failed: 'bg-red-100 text-red-900', revoked: 'bg-red-100 text-red-900'
+    };
+    function badge(status) {
+      var span = document.createElement('span');
+      span.className = 'inline-block rounded-full px-2 py-0.5 text-xs font-bold uppercase ' + (BADGE[status] || 'bg-neutral-200');
+      span.textContent = status;
+      var td = document.createElement('td');
+      td.className = 'py-2 pr-3 whitespace-nowrap';
+      td.appendChild(span);
+      return td;
+    }
+
+    async function loadStats() {
+      var s = await getJson('/admin/api/stats');
+      $('kRevenue').textContent = fmtGhs(s.totals.revenuePesewas);
+      $('kRevenueToday').textContent = fmtGhs(s.totals.revenueTodayPesewas);
+      $('kPaidToday').textContent = String(s.totals.paidTodayCount);
+      $('kActive').textContent = String(s.vouchers.active);
+      $('kPending').textContent = String(s.totals.pendingCount);
+      $('kFailed').textContent = String(s.totals.failedCount);
+
+      var body = $('planRows');
+      body.innerHTML = '';
+      s.byPlan.forEach(function (p) {
+        var tr = document.createElement('tr');
+        tr.className = 'border-t';
+        tr.appendChild(cell(p.name));
+        tr.appendChild(cell(p.sold));
+        tr.appendChild(cell(fmtGhs(p.revenuePesewas)));
+        body.appendChild(tr);
+      });
+    }
+
+    function setHead(labels) {
+      var tr = document.createElement('tr');
+      labels.forEach(function (l) {
+        var th = document.createElement('th');
+        th.className = 'py-2 pr-3';
+        th.textContent = l;
+        tr.appendChild(th);
+      });
+      $('tableHead').innerHTML = '';
+      $('tableHead').appendChild(tr);
+    }
+
+    function renderTransactions(rows, reset) {
+      setHead(['Time', 'Reference', 'Plan', 'Phone', 'Amount', 'Status', 'Voucher']);
+      var body = $('tableBody');
+      if (reset) body.innerHTML = '';
+      rows.forEach(function (r) {
+        var tr = document.createElement('tr');
+        tr.className = 'border-t';
+        tr.appendChild(cell(fmtDate(r.createdAt)));
+        tr.appendChild(cell(r.reference, 'font-mono text-xs'));
+        tr.appendChild(cell(r.planName));
+        tr.appendChild(cell(r.phone));
+        tr.appendChild(cell(fmtGhs(r.amountPesewas)));
+        tr.appendChild(badge(r.status));
+        tr.appendChild(cell(r.voucherCode, 'font-mono'));
+        body.appendChild(tr);
+      });
+    }
+
+    function renderVouchers(rows, reset) {
+      setHead(['Code', 'Plan', 'State', 'Expires', 'Last device', 'Phone', 'Action']);
+      var body = $('tableBody');
+      if (reset) body.innerHTML = '';
+      rows.forEach(function (v) {
+        var tr = document.createElement('tr');
+        tr.className = 'border-t';
+        tr.appendChild(cell(v.code, 'font-mono font-bold'));
+        tr.appendChild(cell(v.planName));
+        tr.appendChild(badge(v.state));
+        tr.appendChild(cell(fmtDate(v.expiresAt)));
+        tr.appendChild(cell(v.lastMac ? (v.lastMac + (v.online ? ' · online' : '')) : null, 'font-mono text-xs'));
+        tr.appendChild(cell(v.phone));
+        var action = document.createElement('td');
+        action.className = 'py-2 pr-3';
+        if (v.state === 'active') {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'rounded-lg border-2 border-black px-3 py-1 text-xs font-bold';
+          btn.textContent = 'Revoke';
+          btn.addEventListener('click', function () { revoke(v.code); });
+          action.appendChild(btn);
+        }
+        tr.appendChild(action);
+        body.appendChild(tr);
+      });
+    }
+
+    async function loadTable(reset) {
+      if (reset) { state.offset = 0; $('tableBody').innerHTML = '<tr><td class="py-3 text-neutral-600">Loading…</td></tr>'; }
+      var url = '/admin/api/' + state.tab + '?filter=' + encodeURIComponent(state.filter) +
+                '&limit=' + PAGE + '&offset=' + state.offset;
+      var data = await getJson(url);
+      if (reset) $('tableBody').innerHTML = '';
+      if (state.tab === 'transactions') renderTransactions(data.rows, false);
+      else renderVouchers(data.rows, false);
+
+      if (reset && data.rows.length === 0) {
+        $('tableBody').innerHTML = '<tr><td class="py-3 text-neutral-600" colspan="7">Nothing to show yet.</td></tr>';
+      }
+      $('moreBtn').classList.toggle('hidden', data.rows.length < PAGE);
+      state.offset += data.rows.length;
+    }
+
+    function setFilterOptions() {
+      var select = $('filter');
+      select.innerHTML = '';
+      FILTERS[state.tab].forEach(function (pair) {
+        var opt = document.createElement('option');
+        opt.value = pair[0];
+        opt.textContent = pair[1];
+        select.appendChild(opt);
+      });
+      select.value = state.filter;
+    }
+
+    function showTab(tab) {
+      state.tab = tab;
+      state.filter = 'all';
+      $('tabTx').setAttribute('aria-selected', String(tab === 'transactions'));
+      $('tabVouchers').setAttribute('aria-selected', String(tab === 'vouchers'));
+      $('hint').textContent = tab === 'vouchers'
+        ? 'Revoking stops a voucher from being used to reconnect. Devices already online stay connected until their time runs out.'
+        : 'Phone numbers are masked. Paid transactions show the voucher issued for them.';
+      setFilterOptions();
+      refresh();
+    }
+
+    async function revoke(code) {
+      var ok = confirm('Revoke voucher ' + code + '?\n\nIt can no longer be used to reconnect. A device that is already online stays connected until its time runs out.');
+      if (!ok) return;
+      try {
+        await getJson('/admin/api/vouchers/' + encodeURIComponent(code) + '/revoke', { method: 'POST' });
+        alertMsg('Voucher ' + code + ' revoked.');
+        await refresh();
+      } catch (err) {
+        alertMsg(err.message);
+      }
+    }
+
+    async function refresh() {
+      alertMsg('');
+      try {
+        await Promise.all([loadStats(), loadTable(true)]);
+      } catch (err) {
+        alertMsg(err.message);
+      }
+    }
+
+    $('tabTx').addEventListener('click', function () { showTab('transactions'); });
+    $('tabVouchers').addEventListener('click', function () { showTab('vouchers'); });
+    $('filter').addEventListener('change', function (e) { state.filter = e.target.value; loadTable(true).catch(function (err) { alertMsg(err.message); }); });
+    $('refreshBtn').addEventListener('click', refresh);
+    $('moreBtn').addEventListener('click', function () {
+      loadTable(false).catch(function (err) { alertMsg(err.message); });
+    });
+
+    showTab('transactions');
+  })();
+  </script>
+</body>
+</html>

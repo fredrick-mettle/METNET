@@ -11,6 +11,7 @@ const paystack = require('./paystack');
 const routerService = require('./routerService');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const ADMIN_DIR = path.join(__dirname, 'admin');
 const DEFAULT_START_BROWSING_URL = 'https://www.google.com';
 const PHONE_PREFIX_PROVIDERS = {
   '024': 'MTN', '054': 'MTN', '055': 'MTN', '059': 'MTN', '025': 'MTN', '053': 'MTN',
@@ -162,6 +163,151 @@ async function reconcileWithPaystack(reference) {
 }
 
 /* ───────────────────────────── App factory ───────────────────────────── */
+
+/* ───────────────────────────── Admin dashboard ───────────────────────────── */
+
+const ADMIN_FILTERS = {
+  transactions: ['all', 'pending', 'success', 'failed'],
+  vouchers: ['all', 'active', 'expired', 'revoked'],
+};
+
+function safeEqual(a, b) {
+  // Hash both sides first so the comparison takes constant time regardless of length.
+  const x = crypto.createHash('sha256').update(String(a)).digest();
+  const y = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(x, y);
+}
+
+/** HTTP Basic auth for the dashboard. Disabled entirely when ADMIN_PASSWORD is empty. */
+function adminAuth(req, res, next) {
+  if (!config.admin.password) {
+    return res.status(503).type('text/plain').send('Admin dashboard is disabled. Set ADMIN_PASSWORD in .env and restart.');
+  }
+  const match = /^Basic (.+)$/.exec(req.get('authorization') || '');
+  if (match) {
+    const decoded = Buffer.from(match[1], 'base64').toString('utf8');
+    const idx = decoded.indexOf(':');
+    const user = idx === -1 ? '' : decoded.slice(0, idx);
+    const pass = idx === -1 ? '' : decoded.slice(idx + 1);
+    // Evaluate both checks without short-circuiting so timing does not reveal which failed.
+    const userOk = safeEqual(user, config.admin.user);
+    const passOk = safeEqual(pass, config.admin.password);
+    if (userOk && passOk) return next();
+  }
+  res.set('WWW-Authenticate', 'Basic realm="METNET Admin", charset="UTF-8"');
+  return res.status(401).type('text/plain').send('Authentication required');
+}
+
+// Only failed sign-ins count, so the dashboard's own requests never get throttled.
+const adminAuthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  skipSuccessfulRequests: true,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: 'Too many failed sign-in attempts. Try again in 15 minutes.',
+});
+
+function pageParams(query) {
+  const limit = Math.min(Math.max(parseInt(query.limit, 10) || 50, 1), 100);
+  const offset = Math.max(parseInt(query.offset, 10) || 0, 0);
+  return { limit, offset };
+}
+
+/** Shows only the first 3 and last 3 digits so the dashboard never exposes full numbers. */
+function maskPhone(phone) {
+  if (!phone) return null;
+  return phone.length > 6 ? `${phone.slice(0, 3)}****${phone.slice(-3)}` : '****';
+}
+
+function nz(value) {
+  return value == null ? 0 : Number(value);
+}
+
+function createAdminRouter() {
+  const router = express.Router();
+  router.use(adminAuthLimiter, adminAuth);
+
+  router.get('/', (req, res) => res.sendFile(path.join(ADMIN_DIR, 'index.html')));
+
+  router.get('/api/stats', (req, res) => {
+    const { totals, vouchers, byPlan } = db.getDashboardStats();
+    res.json({
+      totals: {
+        revenuePesewas: nz(totals.revenue_pesewas),
+        revenueTodayPesewas: nz(totals.revenue_today_pesewas),
+        paidCount: nz(totals.paid_count),
+        paidTodayCount: nz(totals.paid_today_count),
+        pendingCount: nz(totals.pending_count),
+        failedCount: nz(totals.failed_count),
+      },
+      vouchers: {
+        active: nz(vouchers.active_count),
+        revoked: nz(vouchers.revoked_count),
+        total: nz(vouchers.total_count),
+      },
+      byPlan: byPlan.map((p) => ({
+        id: p.id,
+        name: p.name,
+        sold: nz(p.sold),
+        revenuePesewas: nz(p.revenue_pesewas),
+      })),
+    });
+  });
+
+  router.get('/api/transactions', (req, res) => {
+    const filter = ADMIN_FILTERS.transactions.includes(req.query.filter) ? req.query.filter : 'all';
+    const rows = db.listTransactions({ filter, ...pageParams(req.query) });
+    res.json({
+      rows: rows.map((r) => ({
+        reference: r.reference,
+        status: r.status,
+        planName: r.plan_name,
+        phone: maskPhone(r.phone),
+        mac: r.mac,
+        ip: r.ip,
+        amountPesewas: r.amount_pesewas,
+        paystackStatus: r.paystack_status,
+        createdAt: r.created_at,
+        paidAt: r.paid_at,
+        voucherCode: r.voucher_code,
+      })),
+    });
+  });
+
+  router.get('/api/vouchers', (req, res) => {
+    const filter = ADMIN_FILTERS.vouchers.includes(req.query.filter) ? req.query.filter : 'all';
+    const rows = db.listVouchers({ filter, ...pageParams(req.query) });
+    res.json({
+      rows: rows.map((v) => ({
+        code: v.code,
+        state: v.state,
+        planName: v.plan_name,
+        durationMinutes: v.duration_minutes,
+        createdAt: v.created_at,
+        expiresAt: v.expires_at,
+        lastMac: v.last_mac,
+        lastIp: v.last_ip,
+        online: Boolean(v.router_authorized_at),
+        phone: maskPhone(v.phone),
+        reference: v.reference,
+      })),
+    });
+  });
+
+  router.post('/api/vouchers/:code/revoke', (req, res) => {
+    const code = db.normalizeCode(req.params.code);
+    if (!db.isValidCodeFormat(code)) return res.status(400).json({ error: 'Invalid voucher code' });
+    if (!db.revokeVoucher(code)) {
+      return res.status(404).json({ error: 'No active voucher with that code' });
+    }
+    console.log(`[admin] voucher ${code} revoked`);
+    return res.json({ ok: true, code });
+  });
+
+  router.use((req, res) => res.status(404).json({ error: 'Not found' }));
+  return router;
+}
 
 function createApp() {
   const app = express();
@@ -410,6 +556,10 @@ function createApp() {
     }
   });
 
+  /* ── Admin dashboard (authenticated) ── */
+
+  app.use('/admin', createAdminRouter());
+
   /* ── Fallbacks ── */
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
@@ -443,6 +593,12 @@ function start() {
   const server = createApp().listen(config.port, '0.0.0.0', () => {
     console.log(`${config.hotspotName} portal listening on :${config.port}`);
     console.log(`Public URL: ${config.baseUrl}  |  Router: ${config.router.type}`);
+    if (config.admin.password) {
+      console.log(`Admin dashboard: ${config.baseUrl}/admin (user: ${config.admin.user})`);
+      if (config.admin.password.length < 12) console.warn('WARNING: ADMIN_PASSWORD is shorter than 12 characters.');
+    } else {
+      console.log('Admin dashboard disabled (set ADMIN_PASSWORD to enable).');
+    }
   });
 
   const shutdown = () => {

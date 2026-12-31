@@ -273,7 +273,100 @@ function remainingMinutes(voucher, now = Date.now()) {
   return Math.max(1, Math.floor(ms / 60000));
 }
 
+/* ───────────────────────────── Admin queries ───────────────────────────── */
+
+function startOfTodayIso() {
+  const d = new Date();
+  d.setUTCHours(0, 0, 0, 0);
+  return d.toISOString();
+}
+
+/** Aggregate figures for the dashboard header cards and the per-plan table. */
+function getDashboardStats() {
+  const database = conn();
+  const totals = database.prepare(`
+    SELECT
+      SUM(CASE WHEN status = 'success' THEN amount_pesewas END) AS revenue_pesewas,
+      SUM(CASE WHEN status = 'success' AND paid_at >= @today THEN amount_pesewas END) AS revenue_today_pesewas,
+      SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS paid_count,
+      SUM(CASE WHEN status = 'success' AND paid_at >= @today THEN 1 ELSE 0 END) AS paid_today_count,
+      SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+    FROM transactions`).get({ today: startOfTodayIso() });
+
+  const vouchers = database.prepare(`
+    SELECT
+      SUM(CASE WHEN status = 'active' AND expires_at > @now THEN 1 ELSE 0 END) AS active_count,
+      SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END) AS revoked_count,
+      COUNT(*) AS total_count
+    FROM vouchers`).get({ now: nowIso() });
+
+  const byPlan = database.prepare(`
+    SELECT p.id, p.name, COUNT(t.id) AS sold, SUM(t.amount_pesewas) AS revenue_pesewas
+    FROM plans p
+    LEFT JOIN transactions t ON t.plan_id = p.id AND t.status = 'success'
+    GROUP BY p.id
+    ORDER BY p.sort_order`).all();
+
+  return { totals, vouchers, byPlan };
+}
+
+/** Transactions, newest first. filter: all | pending | success | failed */
+function listTransactions({ filter = 'all', limit = 50, offset = 0 } = {}) {
+  const params = { limit, offset };
+  let where = '';
+  if (filter !== 'all') {
+    where = 'WHERE t.status = @status';
+    params.status = filter;
+  }
+  return conn().prepare(`
+    SELECT t.reference, t.status, t.phone, t.mac, t.ip, t.amount_pesewas, t.paystack_status,
+           t.created_at, t.paid_at, p.name AS plan_name, v.code AS voucher_code
+    FROM transactions t
+    JOIN plans p ON p.id = t.plan_id
+    LEFT JOIN vouchers v ON v.id = t.voucher_id
+    ${where}
+    ORDER BY t.created_at DESC, t.id DESC
+    LIMIT @limit OFFSET @offset`).all(params);
+}
+
+/** Vouchers, newest first, with a computed state. filter: all | active | expired | revoked */
+function listVouchers({ filter = 'all', limit = 50, offset = 0 } = {}) {
+  const now = nowIso();
+  const stateSql = `CASE WHEN v.status = 'revoked' THEN 'revoked'
+                         WHEN v.expires_at <= @now THEN 'expired'
+                         ELSE 'active' END`;
+  const params = { limit, offset, now };
+  let where = '';
+  if (filter !== 'all') {
+    where = `WHERE ${stateSql} = @state`;
+    params.state = filter;
+  }
+  return conn().prepare(`
+    SELECT v.code, v.duration_minutes, v.last_mac, v.last_ip, v.created_at, v.expires_at,
+           v.router_authorized_at, ${stateSql} AS state,
+           p.name AS plan_name, t.phone, t.reference
+    FROM vouchers v
+    JOIN plans p ON p.id = v.plan_id
+    LEFT JOIN transactions t ON t.voucher_id = v.id
+    ${where}
+    ORDER BY v.created_at DESC, v.id DESC
+    LIMIT @limit OFFSET @offset`).all(params);
+}
+
+/** Revokes an active voucher so it can no longer be used to reconnect. Returns true if changed. */
+function revokeVoucher(code) {
+  const info = conn()
+    .prepare("UPDATE vouchers SET status = 'revoked' WHERE code = ? AND status = 'active'")
+    .run(code);
+  return info.changes > 0;
+}
+
 module.exports = {
+  getDashboardStats,
+  listTransactions,
+  listVouchers,
+  revokeVoucher,
   init,
   close,
   getActivePlans,

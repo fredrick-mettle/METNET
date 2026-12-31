@@ -34,6 +34,12 @@ const config = {
   dbPath: str('DB_PATH', './data/hotspot.db'),
   defaultCustomerEmail: str('DEFAULT_CUSTOMER_EMAIL', 'customer@example.com'),
 
+  admin: {
+    user: str('ADMIN_USER', 'admin'),
+    // Empty disables the dashboard entirely.
+    password: str('ADMIN_PASSWORD'),
+  },
+
   paystack: {
     secretKey: str('PAYSTACK_SECRET_KEY'),
     publicKey: str('PAYSTACK_PUBLIC_KEY'),
