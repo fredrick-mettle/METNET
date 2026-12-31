@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Wi-Fi Access</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .plan-card[aria-checked="true"] { border-color: #000; box-shadow: 0 0 0 2px #000 inset; background: #fff; }
+    .tab-btn[aria-selected="true"] { background: #000; color: #fff; }
+    .hidden-view { display: none !important; }
+  </style>
+</head>
+<body class="bg-white text-black min-h-screen font-sans antialiased">
+  <main class="max-w-md mx-auto px-4 py-6">
+
+    <header class="text-center">
+      <p class="text-xs font-semibold tracking-widest uppercase text-neutral-600">Welcome to</p>
+      <h1 id="hotspotName" class="text-2xl font-extrabold mt-1">Community Wi-Fi</h1>
+    </header>
+
+    <div class="mt-5 rounded-xl bg-black text-white px-4 py-3 text-center">
+      <p class="font-semibold">Connected to Wi-Fi — Choose a plan to get online</p>
+    </div>
+
+    <p id="deviceStatus" class="mt-3 text-xs text-center text-neutral-600" aria-live="polite"></p>
+
+    <div id="alertBox" role="alert" class="hidden mt-4 rounded-lg border-2 border-black px-4 py-3 text-sm font-medium"></div>
+
+    <div role="tablist" aria-label="Get online" class="mt-5 grid grid-cols-2 gap-2 p-1 rounded-xl border-2 border-black">
+      <button id="tabBuy" role="tab" aria-selected="true" aria-controls="viewBuy" class="tab-btn rounded-lg py-3 font-bold text-sm">Buy a Plan</button>
+      <button id="tabVoucher" role="tab" aria-selected="false" aria-controls="viewVoucher" class="tab-btn rounded-lg py-3 font-bold text-sm">Have a Voucher?</button>
+    </div>
+
+    <section id="viewBuy" role="tabpanel" aria-labelledby="tabBuy" class="mt-6">
+      <h2 class="text-sm font-bold uppercase tracking-wide">1. Select a plan</h2>
+      <div id="plans" role="radiogroup" aria-label="Plans" class="mt-3 grid grid-cols-1 gap-3">
+        <p class="text-sm text-neutral-600">Loading plans…</p>
+      </div>
+
+      <h2 class="text-sm font-bold uppercase tracking-wide mt-7">2. Your mobile money</h2>
+      <form id="payForm" novalidate class="mt-3 space-y-4">
+        <div>
+          <label for="phone" class="block text-sm font-semibold">MTN, Telecel or AT number</label>
+          <input id="phone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="024 123 4567"
+                 class="mt-1 w-full rounded-lg border-2 border-black px-4 py-3 text-base focus:outline-none focus:ring-4 focus:ring-neutral-300" required />
+          <p id="providerHint" class="mt-1 text-xs text-neutral-600"></p>
+        </div>
+        <div>
+          <label for="email" class="block text-sm font-semibold">Email <span class="font-normal text-neutral-500">(optional, for receipt)</span></label>
+          <input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com"
+                 class="mt-1 w-full rounded-lg border-2 border-black px-4 py-3 text-base focus:outline-none focus:ring-4 focus:ring-neutral-300" />
+        </div>
+        <button id="payBtn" type="submit"
+                class="w-full rounded-xl bg-black text-white font-bold py-4 text-lg disabled:opacity-50 focus:outline-none focus:ring-4 focus:ring-neutral-400">
+          Pay with MoMo
+        </button>
+        <p class="text-xs text-center text-neutral-600">You will be taken to Paystack to approve the payment on your phone.</p>
+      </form>
+    </section>
+
+    <section id="viewVoucher" role="tabpanel" aria-labelledby="tabVoucher" class="mt-6 hidden-view">
+      <h2 class="text-sm font-bold uppercase tracking-wide">Reconnect with your voucher</h2>
+      <p class="text-sm text-neutral-700 mt-1">Switched phones or lost connection? Enter the code you received after payment.</p>
+      <form id="voucherForm" novalidate class="mt-4 space-y-4">
+        <div>
+          <label for="voucherCode" class="block text-sm font-semibold">Voucher code</label>
+          <input id="voucherCode" name="voucherCode" type="text" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="WIF-XXXXXX"
+                 maxlength="14"
+                 class="mt-1 w-full rounded-lg border-2 border-black px-4 py-3 text-lg font-mono tracking-widest uppercase focus:outline-none focus:ring-4 focus:ring-neutral-300" required />
+        </div>
+        <button id="voucherBtn" type="submit"
+                class="w-full rounded-xl bg-black text-white font-bold py-4 text-lg disabled:opacity-50 focus:outline-none focus:ring-4 focus:ring-neutral-400">
+          Connect
+        </button>
+      </form>
+    </section>
+
+    <section id="viewOnline" class="hidden-view mt-8 text-center">
+      <p class="text-5xl" aria-hidden="true">✓</p>
+      <h2 class="text-xl font-extrabold mt-2">You're online</h2>
+      <p id="onlineExpiry" class="text-sm text-neutral-700 mt-2"></p>
+      <a id="startBrowsing" href="https://www.google.com"
+         class="inline-block mt-6 w-full rounded-xl bg-black text-white font-bold py-4 text-lg">Start Browsing</a>
+    </section>
+
+    <footer class="mt-10 text-center text-xs text-neutral-500">
+      Secure payments by Paystack · Need help? Ask the network operator.
+    </footer>
+  </main>
+
+  <script>
+  (function () {
+    'use strict';
+
+    var $ = function (id) { return document.getElementById(id); };
+    var STORE_KEY = 'hotspotParams';
+    var MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i;
+    var IPV4_RE = /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/;
+    var NO_DEVICE = 'We could not detect your device. Reconnect to the Wi-Fi and open the portal again.';
+
+    function showAlert(text) {
+      var box = $('alertBox');
+      box.textContent = text;
+      box.classList.remove('hidden');
+    }
+    function hideAlert() { $('alertBox').classList.add('hidden'); }
+
+    function setBusy(btn, busy, label) {
+      btn.disabled = busy;
+      btn.textContent = busy ? 'Please wait…' : label;
+    }
+
+    async function api(path, options) {
+      var res = await fetch(path, Object.assign({ headers: { 'Content-Type': 'application/json' } }, options));
+      var data = {};
+      try { data = await res.json(); } catch (_) { /* non-JSON */ }
+      if (!res.ok) throw new Error(data.error || 'Something went wrong. Please try again.');
+      return data;
+    }
+
+    /* Router redirect capture: MikroTik sends mac/ip/link-login/link-orig/ap;
+       Omada sends clientMac/clientIp/apMac/ssidName/radioId. Stored for the session
+       so a page reload keeps the device details. */
+    function pick(obj, keys) {
+      for (var i = 0; i < keys.length; i++) {
+        if (obj[keys[i]]) return String(obj[keys[i]]).trim();
+      }
+      return '';
+    }
+    function captureRouterParams() {
+      var fromUrl = {};
+      new URLSearchParams(window.location.search).forEach(function (v, k) { fromUrl[k] = v; });
+      var saved = {};
+      try { saved = JSON.parse(sessionStorage.getItem(STORE_KEY) || '{}'); } catch (_) { saved = {}; }
+      var merged = Object.assign({}, saved, fromUrl);
+      var p = {
+        mac: pick(merged, ['mac', 'clientMac', 'client_mac']),
+        ip: pick(merged, ['ip', 'clientIp', 'client_ip']),
+        ap: pick(merged, ['ap', 'apMac', 'ap_mac']),
+        ssid: pick(merged, ['ssid', 'ssidName']),
+        radioId: pick(merged, ['radioId', 'radio_id']),
+        linkLogin: pick(merged, ['link-login', 'link-login-only', 'linkLogin']),
+        linkOrig: pick(merged, ['link-orig', 'linkOrig', 'url']),
+      };
+      try { sessionStorage.setItem(STORE_KEY, JSON.stringify(p)); } catch (_) { /* private mode */ }
+      return p;
+    }
+
+    var device = captureRouterParams();
+    function deviceReady() { return MAC_RE.test(device.mac || '') && IPV4_RE.test(device.ip || ''); }
+
+    function renderDeviceStatus() {
+      var el = $('deviceStatus');
+      if (deviceReady()) {
+        el.textContent = 'Device ' + device.mac.toUpperCase() + ' · ' + device.ip;
+        el.classList.remove('font-bold');
+      } else {
+        el.textContent = NO_DEVICE;
+        el.classList.add('font-bold');
+      }
+    }
+
+    var selectedPlan = '24h';
+
+    async function loadConfig() {
+      try {
+        var cfg = await api('/api/config');
+        if (cfg.hotspotName) {
+          $('hotspotName').textContent = cfg.hotspotName;
+          document.title = cfg.hotspotName;
+        }
+      } catch (_) { /* keep default */ }
+    }
+
+    async function loadPlans() {
+      var box = $('plans');
+      try {
+        var data = await api('/api/plans');
+        var plans = data.plans;
+        if (!plans.some(function (p) { return p.id === selectedPlan; })) selectedPlan = plans[0] && plans[0].id;
+        box.innerHTML = '';
+        plans.forEach(function (plan) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('role', 'radio');
+          btn.setAttribute('aria-checked', String(plan.id === selectedPlan));
+          btn.dataset.id = plan.id;
+          btn.className = 'plan-card w-full text-left rounded-xl border-2 border-neutral-300 px-4 py-3 flex items-center justify-between focus:outline-none focus:ring-4 focus:ring-neutral-300';
+          var left = document.createElement('span');
+          var title = document.createElement('span');
+          title.className = 'block font-extrabold text-base';
+          title.textContent = plan.name;
+          var sub = document.createElement('span');
+          sub.className = 'block text-xs text-neutral-600';
+          sub.textContent = plan.description + ' · Unlimited data';
+          left.appendChild(title);
+          left.appendChild(sub);
+          var price = document.createElement('span');
+          price.className = 'font-extrabold text-lg whitespace-nowrap';
+          price.textContent = plan.priceLabel;
+          btn.appendChild(left);
+          btn.appendChild(price);
+          btn.addEventListener('click', function () { selectPlan(plan.id); });
+          box.appendChild(btn);
+        });
+      } catch (err) {
+        box.innerHTML = '';
+        var p = document.createElement('p');
+        p.className = 'text-sm font-semibold';
+        p.textContent = 'Plans are unavailable right now. Please refresh the page.';
+        box.appendChild(p);
+      }
+    }
+
+    function selectPlan(id) {
+      selectedPlan = id;
+      document.querySelectorAll('.plan-card').forEach(function (el) {
+        el.setAttribute('aria-checked', String(el.dataset.id === id));
+      });
+    }
+
+    function showTab(name) {
+      var buy = name === 'buy';
+      $('tabBuy').setAttribute('aria-selected', String(buy));
+      $('tabVoucher').setAttribute('aria-selected', String(!buy));
+      $('viewBuy').classList.toggle('hidden-view', !buy);
+      $('viewVoucher').classList.toggle('hidden-view', buy);
+      hideAlert();
+    }
+    $('tabBuy').addEventListener('click', function () { showTab('buy'); });
+    $('tabVoucher').addEventListener('click', function () { showTab('voucher'); });
+
+    var PREFIXES = {
+      MTN: ['024', '054', '055', '059', '025', '053'],
+      Telecel: ['020', '050'],
+      AT: ['026', '027', '056', '057']
+    };
+    $('phone').addEventListener('input', function (e) {
+      var digits = e.target.value.replace(/[\s\-()]/g, '');
+      if (digits.indexOf('+233') === 0) digits = '0' + digits.slice(4);
+      else if (digits.indexOf('233') === 0 && digits.length >= 4) digits = '0' + digits.slice(3);
+      var prefix = digits.slice(0, 3);
+      var found = Object.keys(PREFIXES).filter(function (k) { return PREFIXES[k].indexOf(prefix) !== -1; })[0];
+      $('providerHint').textContent = found ? found + ' Mobile Money detected' : '';
+    });
+
+    $('payForm').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      hideAlert();
+      if (!deviceReady()) { showAlert(NO_DEVICE); return; }
+      var phone = $('phone').value.trim();
+      if (!phone) { showAlert('Enter your mobile money number.'); return; }
+      if (!selectedPlan) { showAlert('Please choose a plan.'); return; }
+
+      var btn = $('payBtn');
+      setBusy(btn, true, 'Pay with MoMo');
+      try {
+        var data = await api('/api/pay/initialize', {
+          method: 'POST',
+          body: JSON.stringify({
+            planId: selectedPlan,
+            phone: phone,
+            email: $('email').value.trim(),
+            macAddress: device.mac,
+            ipAddress: device.ip,
+            ap: device.ap,
+            ssid: device.ssid,
+            radioId: device.radioId,
+            linkLogin: device.linkLogin,
+            linkOrig: device.linkOrig
+          })
+        });
+        sessionStorage.setItem('lastReference', data.reference);
+        window.location.href = data.authorizationUrl;
+      } catch (err) {
+        showAlert(err.message);
+        setBusy(btn, false, 'Pay with MoMo');
+      }
+    });
+
+    $('voucherCode').addEventListener('input', function (e) {
+      e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    });
+
+    $('voucherForm').addEventListener('submit', async function (e) {
+      e.preventDefault();
+      hideAlert();
+      if (!deviceReady()) { showAlert(NO_DEVICE); return; }
+      var code = $('voucherCode').value.trim();
+      if (!code) { showAlert('Enter your voucher code.'); return; }
+
+      var btn = $('voucherBtn');
+      setBusy(btn, true, 'Connect');
+      try {
+        var data = await api('/api/voucher/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            voucherCode: code,
+            macAddress: device.mac,
+            ipAddress: device.ip,
+            ap: device.ap,
+            ssid: device.ssid,
+            radioId: device.radioId,
+            linkOrig: device.linkOrig
+          })
+        });
+        showOnline(data);
+      } catch (err) {
+        showAlert(err.message);
+        setBusy(btn, false, 'Connect');
+      }
+    });
+
+    function showOnline(data) {
+      document.querySelector('header').classList.add('hidden-view');
+      ['viewBuy', 'viewVoucher'].forEach(function (id) { $(id).classList.add('hidden-view'); });
+      document.querySelector('[role="tablist"]').classList.add('hidden-view');
+      $('deviceStatus').classList.add('hidden-view');
+      hideAlert();
+      var expiry = new Date(data.expiresAt);
+      $('onlineExpiry').textContent = 'Access valid until ' + expiry.toLocaleString('en-GH', { dateStyle: 'medium', timeStyle: 'short' });
+      $('startBrowsing').href = data.startBrowsingUrl || 'https://www.google.com';
+      $('viewOnline').classList.remove('hidden-view');
+    }
+
+    var params = new URLSearchParams(window.location.search);
+    if (params.get('payment') === 'error' && params.get('message')) showAlert(params.get('message'));
+    renderDeviceStatus();
+    loadConfig();
+    loadPlans();
+  })();
+  </script>
+</body>
+</html>
