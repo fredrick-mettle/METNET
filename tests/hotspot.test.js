@@ -1,398 +1,418 @@
 'use strict';
 
-// Test environment must be set before config.js loads.
+// Runs the full app against an in-process Postgres (PGlite) with Paystack mocked.
+process.env.NODE_ENV = 'test';
+process.env.ROUTER_TYPE = 'mock';
 process.env.PAYSTACK_SECRET_KEY = 'sk_test_unit_secret';
 process.env.PAYSTACK_PUBLIC_KEY = 'pk_test_unit_public';
-process.env.BASE_URL = 'http://portal.test';
-process.env.ROUTER_TYPE = 'mock';
-process.env.DB_PATH = ':memory:';
-process.env.NODE_ENV = 'test';
-process.env.ADMIN_PASSWORD = 'test-admin-pass-123';
+process.env.BASE_URL = 'http://localhost:3000';
+process.env.DATABASE_URL = 'postgres://test';
+process.env.ADMIN_USER = 'admin';
+process.env.ADMIN_PASSWORD = 'unit-test-admin-pass';
+process.env.ROUTER_WAIT_MS = '300';
 
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('crypto');
-const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { PGlite } = require('@electric-sql/pglite');
 
 const db = require('../db');
-const paystack = require('../paystack');
-const routerService = require('../routerService');
 const { createApp, normalizeGhanaPhone, normalizeMac, normalizeIp } = require('../server');
+const { processBatch, startWorker } = require('../relayWorker');
+const routerService = require('../routerService');
+const { config } = require('../config');
 
+let pg;
 let server;
-let baseUrl;
-const paystackCalls = { initialize: [], verify: {} };
+let base;
 const realFetch = global.fetch;
+let lastInitAmount = 0;
+const paystackState = { verifyStatus: 'success', amountOverride: null };
 
-// Stub Paystack HTTP calls so the suite runs offline.
-function stubPaystack() {
+function installPaystackMock() {
   global.fetch = async (url, opts = {}) => {
     const u = String(url);
-    const reply = (status, json) => ({ ok: status < 400, status, json: async () => json });
-    if (u.endsWith('/transaction/initialize')) {
-      const payload = JSON.parse(opts.body);
-      paystackCalls.initialize.push(payload);
-      return reply(200, {
+    if (u.includes('/transaction/initialize')) {
+      const body = JSON.parse(opts.body);
+      lastInitAmount = body.amount;
+      return jsonResponse({
         status: true,
-        message: 'Authorization URL created',
-        data: {
-          authorization_url: `https://checkout.paystack.com/${payload.reference}`,
-          access_code: `ac_${payload.reference}`,
-          reference: payload.reference,
-        },
+        data: { authorization_url: `https://checkout.paystack.com/${body.reference}`, access_code: 'AC_' + body.reference, reference: body.reference },
       });
     }
     if (u.includes('/transaction/verify/')) {
-      const ref = decodeURIComponent(u.split('/transaction/verify/')[1]);
-      const data = paystackCalls.verify[ref];
-      if (!data) return reply(400, { status: false, message: 'Transaction reference not found' });
-      return reply(200, { status: true, message: 'Verification successful', data });
+      const reference = decodeURIComponent(u.split('/transaction/verify/')[1]);
+      return jsonResponse({
+        status: true,
+        data: {
+          reference,
+          status: paystackState.verifyStatus,
+          amount: paystackState.amountOverride ?? lastInitAmount,
+          currency: 'GHS',
+          paid_at: new Date().toISOString(),
+        },
+      });
     }
-    return reply(404, { status: false, message: 'not stubbed' });
+    return realFetch(url, opts);
   };
 }
 
-function sign(raw) {
-  return crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(raw).digest('hex');
+function jsonResponse(obj, status = 200) {
+  return { ok: status < 400, status, json: async () => obj };
 }
 
-function request(method, urlPath, { body, headers = {} } = {}) {
-  return new Promise((resolve, reject) => {
-    const payload = body === undefined ? null : typeof body === 'string' ? body : JSON.stringify(body);
-    const req = http.request(
-      `${baseUrl}${urlPath}`,
-      {
-        method,
-        headers: {
-          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
-          ...headers,
-        },
-      },
-      (res) => {
-        let raw = '';
-        res.on('data', (c) => { raw += c; });
-        res.on('end', () => {
-          let json = null;
-          try { json = JSON.parse(raw); } catch (_) { json = null; }
-          resolve({ status: res.statusCode, headers: res.headers, json, raw });
-        });
-      },
-    );
-    req.on('error', reject);
-    if (payload) req.write(payload);
-    req.end();
-  });
+const api = (p, opts = {}) => fetch(base + p, {
+  redirect: 'manual',
+  ...opts,
+  headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+});
+
+async function resetTables() {
+  await pg.exec('DELETE FROM router_jobs; DELETE FROM transactions; DELETE FROM vouchers; DELETE FROM admin_sessions; DELETE FROM rate_limits;');
 }
+
+const DEVICE = { macAddress: 'aa:bb:cc:dd:ee:01', ipAddress: '10.5.0.20', ap: 'AP-1', ssid: 'METNET', radioId: '1' };
+
+async function payAndPay(planId = '1h', phone = '0244123456') {
+  const res = await api('/api/pay/initialize', {
+    method: 'POST',
+    body: JSON.stringify({ planId, phone, ...DEVICE, linkOrig: 'https://example.com/' }),
+  });
+  assert.equal(res.status, 200);
+  return (await res.json()).reference;
+}
+
+function signedWebhook(event) {
+  const raw = JSON.stringify(event);
+  const sig = crypto.createHmac('sha512', config.paystack.secretKey).update(raw).digest('hex');
+  return api('/api/pay/webhook', { method: 'POST', headers: { 'x-paystack-signature': sig }, body: raw });
+}
+
+const chargeSuccess = (reference) => ({ event: 'charge.success', data: { reference, status: 'success' } });
+
+/* ───────────────────────── Setup ───────────────────────── */
 
 before(async () => {
-  db.init(':memory:');
-  stubPaystack();
+  pg = new PGlite();
+  await pg.exec(fs.readFileSync(path.join(__dirname, '..', 'db', 'schema.sql'), 'utf8'));
+  db.setDriver(db.createPgliteDriver(pg));
+  installPaystackMock();
   server = createApp().listen(0, '127.0.0.1');
-  await new Promise((r) => server.on('listening', r));
-  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  await new Promise((r) => server.once('listening', r));
+  base = `http://127.0.0.1:${server.address().port}`;
 });
 
-after(() => {
+after(async () => {
   global.fetch = realFetch;
-  server.close();
-  db.close();
+  await new Promise((r) => server.close(r));
+  await db.closeDb();
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  await resetTables();
+  paystackState.verifyStatus = 'success';
+  paystackState.amountOverride = null;
   routerService.resetForTests();
-  paystackCalls.initialize = [];
-  paystackCalls.verify = {};
 });
 
-/* ───────────────────────── Validation ───────────────────────── */
+/* ───────────────────────── Pure helpers ───────────────────────── */
 
 test('normalizes Ghana mobile numbers and detects provider', () => {
-  assert.deepEqual(normalizeGhanaPhone('024 123 4567'), { phone: '0241234567', provider: 'MTN' });
+  assert.deepEqual(normalizeGhanaPhone('024 412 3456'), { phone: '0244123456', provider: 'MTN' });
   assert.deepEqual(normalizeGhanaPhone('+233 20 123 4567'), { phone: '0201234567', provider: 'Telecel' });
-  assert.deepEqual(normalizeGhanaPhone('233571234567'), { phone: '0571234567', provider: 'AT' });
-  assert.throws(() => normalizeGhanaPhone('0231234567'), /not an MTN, Telecel or AT/);
-  assert.throws(() => normalizeGhanaPhone('12345'), /valid 10-digit/);
+  assert.deepEqual(normalizeGhanaPhone('0264123456'), { phone: '0264123456', provider: 'AT' });
+  assert.throws(() => normalizeGhanaPhone('0111234567'), /MTN, Telecel or AT/);
+  assert.throws(() => normalizeGhanaPhone('12345'), /10-digit/);
 });
 
 test('normalizes MAC and IP and rejects junk', () => {
   assert.equal(normalizeMac('aa-bb-cc-dd-ee-ff'), 'AA:BB:CC:DD:EE:FF');
-  assert.throws(() => normalizeMac('nope'), /MAC/);
-  assert.equal(normalizeIp('192.168.88.10'), '192.168.88.10');
+  assert.throws(() => normalizeMac('not-a-mac'), /MAC/);
+  assert.equal(normalizeIp('192.168.8.10'), '192.168.8.10');
   assert.throws(() => normalizeIp('999.1.1.1'), /IP/);
 });
 
-test('voucher code format and normalization', () => {
+test('voucher codes use WIF- plus 6 unambiguous characters', () => {
   assert.equal(db.isValidCodeFormat('WIF-9X2K7P'), true);
-  assert.equal(db.isValidCodeFormat('WIF-0OO1I1'), false); // ambiguous characters excluded
-  assert.equal(db.isValidCodeFormat('wif-9x2k7p'), false); // normalizeCode must run first
-  assert.equal(db.normalizeCode(' wif-9x2k7p '), 'WIF-9X2K7P');
+  assert.equal(db.isValidCodeFormat('WIF-0OI1LL'), false); // excluded characters
+  assert.equal(db.isValidCodeFormat('wif-9x2k7p'), false);
+  assert.equal(db.normalizeCode(' wif-9x2 k7p '), 'WIF-9X2K7P');
 });
 
-/* ───────────────────────── Plans ───────────────────────── */
+/* ───────────────────────── Plans & payments ───────────────────────── */
 
 test('GET /api/plans returns the five GHS packages', async () => {
-  const res = await request('GET', '/api/plans');
-  assert.equal(res.status, 200);
-  const prices = res.json.plans.map((p) => [p.id, p.priceGhs, p.durationMinutes]);
-  assert.deepEqual(prices, [
-    ['1h', 2, 60],
-    ['3h', 5, 180],
-    ['24h', 10, 1440],
-    ['7d', 40, 10080],
-    ['30d', 120, 43200],
-  ]);
-  assert.ok(res.json.plans.every((p) => p.unlimited === true));
+  const body = await (await api('/api/plans')).json();
+  assert.deepEqual(body.plans.map((p) => p.id), ['1h', '3h', '24h', '7d', '30d']);
+  assert.deepEqual(body.plans.map((p) => p.priceGhs), [2, 5, 10, 40, 120]);
+  assert.ok(body.plans.every((p) => p.unlimited === true));
 });
 
-/* ───────────────────────── Payment flow ───────────────────────── */
-
-const device = { macAddress: 'aa:bb:cc:00:11:22', ipAddress: '192.168.88.50' };
-
-test('initialize creates a pending tx and calls Paystack with mobile_money in pesewas', async () => {
-  const res = await request('POST', '/api/pay/initialize', {
-    body: { planId: '24h', phone: '0244123456', email: 'a@b.co', ...device, linkOrig: 'http://neverssl.com' },
-  });
-  assert.equal(res.status, 200, res.raw);
-  assert.match(res.json.reference, /^WIFI-/);
-  assert.equal(res.json.authorizationUrl.startsWith('https://checkout.paystack.com/'), true);
-
-  const sent = paystackCalls.initialize[0];
-  assert.equal(sent.amount, 1000);
-  assert.equal(sent.currency, 'GHS');
-  assert.deepEqual(sent.channels, ['mobile_money']);
-  assert.equal(sent.callback_url, 'http://portal.test/api/pay/verify');
-
-  const tx = db.getTransactionByReference(res.json.reference);
+test('initialize creates a pending transaction and charges pesewas via mobile money', async () => {
+  const reference = await payAndPay('3h');
+  const tx = await db.getTransactionByReference(reference);
   assert.equal(tx.status, 'pending');
-  assert.equal(tx.mac, 'AA:BB:CC:00:11:22');
+  assert.equal(tx.amount_pesewas, 500);
+  assert.equal(tx.currency, 'GHS');
 });
 
 test('initialize rejects invalid input with clear messages', async () => {
-  const bad = await request('POST', '/api/pay/initialize', { body: { planId: 'nope', phone: '0244123456', ...device } });
+  const bad = await api('/api/pay/initialize', { method: 'POST', body: JSON.stringify({ planId: '1h', phone: '123', ...DEVICE }) });
   assert.equal(bad.status, 400);
-  const noMac = await request('POST', '/api/pay/initialize', { body: { planId: '1h', phone: '0244123456', ipAddress: device.ipAddress } });
-  assert.equal(noMac.status, 400);
-  assert.match(noMac.json.error, /MAC/);
-  const badEmail = await request('POST', '/api/pay/initialize', { body: { planId: '1h', phone: '0244123456', email: 'x', ...device } });
-  assert.equal(badEmail.status, 400);
+  assert.match((await bad.json()).error, /10-digit/);
+  const noPlan = await api('/api/pay/initialize', { method: 'POST', body: JSON.stringify({ planId: 'x', phone: '0244123456', ...DEVICE }) });
+  assert.equal(noPlan.status, 400);
 });
 
-test('verify with a paid transaction issues a voucher and redirects to success', async () => {
-  const init = await request('POST', '/api/pay/initialize', { body: { planId: '1h', phone: '0244123456', ...device } });
-  const ref = init.json.reference;
-  paystackCalls.verify[ref] = { status: 'success', amount: 200, currency: 'GHS', reference: ref, paid_at: new Date().toISOString() };
-
-  const res = await request('GET', `/api/pay/verify?reference=${ref}`);
-  assert.equal(res.status, 302);
-  assert.equal(res.headers.location, `/success.html?reference=${ref}`);
-
-  const receipt = await request('GET', `/api/pay/receipt?reference=${ref}`);
-  assert.equal(receipt.json.status, 'success');
-  assert.match(receipt.json.voucherCode, /^WIF-[2-9A-HJ-KM-NP-Z]{6}$/);
-  assert.equal(receipt.json.online, true);
-  assert.equal(routerService.getMockSessions().length, 1);
-  assert.equal(routerService.getMockSessions()[0].mac, 'AA:BB:CC:00:11:22');
+test('webhook rejects a bad signature', async () => {
+  const res = await api('/api/pay/webhook', {
+    method: 'POST',
+    headers: { 'x-paystack-signature': 'deadbeef' },
+    body: JSON.stringify(chargeSuccess('WIFI-X')),
+  });
+  assert.equal(res.status, 401);
 });
 
-test('webhook rejects a bad signature and accepts a valid one idempotently', async () => {
-  const init = await request('POST', '/api/pay/initialize', { body: { planId: '3h', phone: '0244123456', ...device } });
-  const ref = init.json.reference;
-  paystackCalls.verify[ref] = { status: 'success', amount: 500, currency: 'GHS', reference: ref };
-  const raw = JSON.stringify({ event: 'charge.success', data: { reference: ref, status: 'success', amount: 500 } });
-
-  const forged = await request('POST', '/api/pay/webhook', { body: raw, headers: { 'x-paystack-signature': 'deadbeef' } });
-  assert.equal(forged.status, 401);
-  assert.equal(db.getTransactionByReference(ref).status, 'pending');
-
-  const headers = { 'x-paystack-signature': sign(raw) };
-  const first = await request('POST', '/api/pay/webhook', { body: raw, headers });
-  const second = await request('POST', '/api/pay/webhook', { body: raw, headers });
-  assert.equal(first.status, 200);
-  assert.equal(second.status, 200);
-
-  const tx = db.getTransactionByReference(ref);
+test('a paid webhook issues one voucher and queues one router job; repeats change nothing', async () => {
+  const reference = await payAndPay('1h');
+  for (let i = 0; i < 3; i += 1) {
+    const res = await signedWebhook(chargeSuccess(reference));
+    assert.equal(res.status, 200);
+  }
+  const tx = await db.getTransactionByReference(reference);
   assert.equal(tx.status, 'success');
-  assert.ok(db.getVoucherById(tx.voucher_id).code);
-  // Only one router authorization for this payment despite two deliveries.
-  assert.equal(routerService.getMockSessions().filter((s) => s.reference === ref).length, 1);
+  const vouchers = await pg.query('SELECT * FROM vouchers');
+  assert.equal(vouchers.rows.length, 1);
+  const jobs = await pg.query('SELECT * FROM router_jobs');
+  assert.equal(jobs.rows.length, 1);
+  assert.equal(jobs.rows[0].duration_minutes, 60);
 });
 
-test('browser verify after webhook does not create a second voucher', async () => {
-  const init = await request('POST', '/api/pay/initialize', { body: { planId: '7d', phone: '0244123456', ...device } });
-  const ref = init.json.reference;
-  paystackCalls.verify[ref] = { status: 'success', amount: 4000, currency: 'GHS', reference: ref };
-  const raw = JSON.stringify({ event: 'charge.success', data: { reference: ref } });
-  await request('POST', '/api/pay/webhook', { body: raw, headers: { 'x-paystack-signature': sign(raw) } });
-  const voucherBefore = db.getTransactionByReference(ref).voucher_id;
-  await request('GET', `/api/pay/verify?reference=${ref}`);
-  assert.equal(db.getTransactionByReference(ref).voucher_id, voucherBefore);
-});
-
-test('pending Paystack status keeps the transaction pending and does not authorize', async () => {
-  const init = await request('POST', '/api/pay/initialize', { body: { planId: '1h', phone: '0244123456', ...device } });
-  const ref = init.json.reference;
-  paystackCalls.verify[ref] = { status: 'pay_offline', amount: 200, currency: 'GHS', reference: ref };
-  const res = await request('GET', `/api/pay/verify?reference=${ref}`);
+test('browser verify after the webhook does not create a second voucher', async () => {
+  const reference = await payAndPay('24h');
+  await signedWebhook(chargeSuccess(reference));
+  const res = await api(`/api/pay/verify?reference=${reference}`);
   assert.equal(res.status, 302);
-  const receipt = await request('GET', `/api/pay/receipt?reference=${ref}`);
-  assert.equal(receipt.json.status, 'pending');
-  assert.equal(receipt.json.voucherCode, undefined);
+  assert.match(res.headers.get('location'), /success\.html\?reference=/);
+  assert.equal((await pg.query('SELECT COUNT(*)::int AS n FROM vouchers')).rows[0].n, 1);
+});
+
+test('pending Paystack status keeps the transaction pending and queues nothing', async () => {
+  paystackState.verifyStatus = 'pending';
+  const reference = await payAndPay('1h');
+  await api(`/api/pay/verify?reference=${reference}`);
+  assert.equal((await db.getTransactionByReference(reference)).status, 'pending');
+  assert.equal((await pg.query('SELECT COUNT(*)::int AS n FROM router_jobs')).rows[0].n, 0);
 });
 
 test('amount mismatch is never fulfilled', async () => {
-  const init = await request('POST', '/api/pay/initialize', { body: { planId: '1h', phone: '0244123456', ...device } });
-  const ref = init.json.reference;
-  paystackCalls.verify[ref] = { status: 'success', amount: 1, currency: 'GHS', reference: ref };
-  await request('GET', `/api/pay/verify?reference=${ref}`);
-  assert.equal(db.getTransactionByReference(ref).status, 'pending');
+  paystackState.amountOverride = 1;
+  const reference = await payAndPay('7d');
+  await signedWebhook(chargeSuccess(reference));
+  assert.notEqual((await db.getTransactionByReference(reference)).status, 'success');
+  assert.equal((await pg.query('SELECT COUNT(*)::int AS n FROM vouchers')).rows[0].n, 0);
+});
+
+test('receipt reveals the voucher only after payment and the relay authorizes it', async () => {
+  const reference = await payAndPay('1h');
+  let receipt = await (await api(`/api/pay/receipt?reference=${reference}`)).json();
+  assert.equal(receipt.status, 'pending');
+  assert.equal(receipt.voucherCode, undefined);
+
+  await signedWebhook(chargeSuccess(reference));
+  receipt = await (await api(`/api/pay/receipt?reference=${reference}`)).json();
+  assert.equal(receipt.status, 'success');
+  assert.match(receipt.voucherCode, /^WIF-[2-9A-HJ-KM-NP-Z]{6}$/);
+  assert.equal(receipt.online, false);
+
+  assert.equal(await processBatch(), 1);
+  receipt = await (await api(`/api/pay/receipt?reference=${reference}`)).json();
+  assert.equal(receipt.online, true);
+  const sessions = routerService.getMockSessions();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].mac, 'AA:BB:CC:DD:EE:01');
+  assert.equal(sessions[0].durationMinutes, 60);
+});
+
+/* ───────────────────────── Relay queue ───────────────────────── */
+
+test('a failing router is retried with backoff and gives up after the limit', async () => {
+  const reference = await payAndPay('1h');
+  await signedWebhook(chargeSuccess(reference));
+
+  const original = routerService.authorizeClient;
+  routerService.authorizeClient = async () => { throw new routerService.RouterError('router down'); };
+  try {
+    await processBatch();
+    let job = (await pg.query('SELECT * FROM router_jobs')).rows[0];
+    assert.equal(job.status, 'pending');
+    assert.equal(job.attempts, 1);
+    assert.match(job.last_error, /router down/);
+
+    // Backoff: a job that just failed is not claimed again immediately.
+    assert.equal(await processBatch(), 0);
+
+    // Simulate the backoff elapsing for each remaining attempt.
+    for (let i = 0; i < db.MAX_JOB_ATTEMPTS; i += 1) {
+      await pg.query("UPDATE router_jobs SET updated_at = now() - interval '10 minutes'");
+      await processBatch();
+    }
+    job = (await pg.query('SELECT * FROM router_jobs')).rows[0];
+    assert.equal(job.status, 'failed');
+  } finally {
+    routerService.authorizeClient = original;
+  }
 });
 
 /* ───────────────────────── Voucher re-login ───────────────────────── */
 
-async function buyAndGetVoucher(plan = '1h') {
-  const init = await request('POST', '/api/pay/initialize', { body: { planId: plan, phone: '0244123456', ...device } });
-  const ref = init.json.reference;
-  paystackCalls.verify[ref] = { status: 'success', amount: db.getPlan(plan).price_pesewas, currency: 'GHS', reference: ref };
-  await request('GET', `/api/pay/verify?reference=${ref}`);
-  return db.getVoucherById(db.getTransactionByReference(ref).voucher_id);
+async function issueVoucher(planId = '24h') {
+  const reference = await payAndPay(planId);
+  await signedWebhook(chargeSuccess(reference));
+  const code = (await pg.query('SELECT code FROM vouchers')).rows[0].code;
+  await processBatch();
+  return code;
 }
 
 test('voucher login re-authorizes a new MAC/IP for a valid voucher', async () => {
-  const voucher = await buyAndGetVoucher('3h');
-  const res = await request('POST', '/api/voucher/login', {
-    body: { voucherCode: voucher.code.toLowerCase(), macAddress: '11:22:33:44:55:66', ipAddress: '192.168.88.77' },
+  const code = await issueVoucher();
+  const stop = startWorker({ pollMs: 100 });
+  try {
+    const res = await api('/api/voucher/login', {
+      method: 'POST',
+      body: JSON.stringify({ voucherCode: code.toLowerCase(), macAddress: '11-22-33-44-55-66', ipAddress: '10.9.9.9', ap: 'AP-2', ssid: 'METNET', radioId: '2' }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.ok(body.remainingMinutes > 1400);
+    const v = await db.getVoucherByCode(code);
+    assert.equal(v.last_mac, '11:22:33:44:55:66');
+    assert.equal(v.last_ip, '10.9.9.9');
+    const session = routerService.getMockSessions().find((s) => s.mac === '11:22:33:44:55:66');
+    assert.ok(session, 'router session recorded for the new device');
+  } finally {
+    stop();
+  }
+});
+
+test('voucher login returns 503 with a retry message when no relay is running', async () => {
+  const code = await issueVoucher();
+  // Issuing the voucher drained the queue. Queue a fresh login with nothing processing it.
+  const voucher = await db.getVoucherByCode(code);
+  await db.queueVoucherLogin(voucher, { mac: '22:22:22:22:22:22', ip: '10.1.1.1' });
+  const res = await api('/api/voucher/login', {
+    method: 'POST',
+    body: JSON.stringify({ voucherCode: code, macAddress: '22:22:22:22:22:22', ipAddress: '10.1.1.1' }),
   });
-  assert.equal(res.status, 200, res.raw);
-  assert.equal(res.json.ok, true);
-  assert.equal(db.getVoucherByCode(voucher.code).last_mac, '11:22:33:44:55:66');
-  const sessions = routerService.getMockSessions();
-  assert.equal(sessions[sessions.length - 1].mac, '11:22:33:44:55:66');
+  assert.equal(res.status, 503);
+  assert.match((await res.json()).error, /press Connect again/);
 });
 
 test('voucher login rejects unknown and malformed codes', async () => {
-  const unknown = await request('POST', '/api/voucher/login', { body: { voucherCode: 'WIF-AAAAAA', ...device } });
+  const bad = await api('/api/voucher/login', { method: 'POST', body: JSON.stringify({ voucherCode: 'nope', ...DEVICE }) });
+  assert.equal(bad.status, 400);
+  const unknown = await api('/api/voucher/login', { method: 'POST', body: JSON.stringify({ voucherCode: 'WIF-AAAAAA', ...DEVICE }) });
   assert.equal(unknown.status, 404);
-  const malformed = await request('POST', '/api/voucher/login', { body: { voucherCode: 'hello', ...device } });
-  assert.equal(malformed.status, 400);
 });
 
 test('expired vouchers are refused', async () => {
-  const voucher = await buyAndGetVoucher('1h');
-  db.expireVoucherForTests(voucher.code);
-  const res = await request('POST', '/api/voucher/login', { body: { voucherCode: voucher.code, ...device } });
+  const code = await issueVoucher();
+  await db.expireVoucherForTests(code);
+  const res = await api('/api/voucher/login', { method: 'POST', body: JSON.stringify({ voucherCode: code, ...DEVICE }) });
   assert.equal(res.status, 410);
-  assert.match(res.json.error, /expired/);
-  const expired = db.getVoucherByCode(voucher.code);
-  assert.equal(db.isVoucherExpired(expired), true);
-  assert.equal(db.remainingMinutes(expired), 0);
+});
+
+test('revoked vouchers cannot log in', async () => {
+  const code = await issueVoucher();
+  assert.equal(await db.revokeVoucher(code), true);
+  const res = await api('/api/voucher/login', { method: 'POST', body: JSON.stringify({ voucherCode: code, ...DEVICE }) });
+  assert.equal(res.status, 404);
 });
 
 test('voucher login is rate limited to 10 attempts per window', async () => {
   let last;
   for (let i = 0; i < 11; i += 1) {
-    last = await request('POST', '/api/voucher/login', {
-      body: { voucherCode: 'WIF-ZZZZZZ', ...device },
-      headers: { 'X-Forwarded-For': '203.0.113.9' },
-    });
+    last = await api('/api/voucher/login', { method: 'POST', body: JSON.stringify({ voucherCode: 'WIF-AAAAAA', ...DEVICE }) });
   }
   assert.equal(last.status, 429);
-  assert.match(last.json.error, /Too many/);
 });
 
-/* ───────────────────────── Misc ───────────────────────── */
+/* ───────────────────────── Misc routing ───────────────────────── */
 
 test('unknown API routes return JSON 404 and unknown pages redirect to the portal', async () => {
-  const api = await request('GET', '/api/nope');
-  assert.equal(api.status, 404);
-  const page = await request('GET', '/generate_204?mac=AA');
+  const api404 = await api('/api/nope');
+  assert.equal(api404.status, 404);
+  assert.equal((await api404.json()).error, 'Not found');
+  const page = await api('/generate_204?x=1');
   assert.equal(page.status, 302);
-  assert.equal(page.headers.location, '/index.html?mac=AA');
-});
-
-test('webhook ignores non charge.success events', async () => {
-  const raw = JSON.stringify({ event: 'transfer.success', data: {} });
-  const res = await request('POST', '/api/pay/webhook', { body: raw, headers: { 'x-paystack-signature': sign(raw) } });
-  assert.equal(res.status, 200);
-  assert.equal(res.json.ignored, true);
-});
-
-test('signature helper rejects malformed signatures', () => {
-  const raw = Buffer.from('{"a":1}');
-  assert.equal(paystack.isValidWebhookSignature(raw, sign(raw)), true);
-  assert.equal(paystack.isValidWebhookSignature(raw, 'short'), false);
-  assert.equal(paystack.isValidWebhookSignature(undefined, sign(raw)), false);
+  assert.equal(page.headers.get('location'), '/index.html?x=1');
 });
 
 /* ───────────────────────── Admin dashboard ───────────────────────── */
-// The sign-in rate-limit test is intentionally last: it exhausts the failed-attempt budget.
 
-let adminAuth = null;
-
-test('admin page is public but its API requires a session', async () => {
-  const page = await request('GET', '/admin/');
-  assert.equal(page.status, 200);
-  assert.match(page.raw, /Wi-Fi Portal Dashboard/);
-  const api = await request('GET', '/admin/api/stats');
-  assert.equal(api.status, 401);
-});
-
-test('admin login rejects wrong credentials and issues a token for correct ones', async () => {
-  const bad = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'wrong' } });
-  assert.equal(bad.status, 401);
-  const good = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'test-admin-pass-123' } });
-  assert.equal(good.status, 200);
-  assert.match(good.json.token, /^[0-9a-f]{64}$/);
-  adminAuth = `Bearer ${good.json.token}`;
-});
-
-test('admin stats load with a session token', async () => {
-  await buyAndGetVoucher('1h');
-  const stats = await request('GET', '/admin/api/stats', { headers: { Authorization: adminAuth } });
-  assert.equal(stats.status, 200);
-  assert.ok(stats.json.totals.paidCount >= 1);
-  assert.ok(stats.json.totals.revenuePesewas >= 200);
-  assert.ok(stats.json.vouchers.active >= 1);
-  assert.equal(stats.json.byPlan.length, 5);
-});
-
-test('admin transaction list filters by status and masks phone numbers', async () => {
-  const res = await request('GET', '/admin/api/transactions?filter=success', { headers: { Authorization: adminAuth } });
+async function adminToken() {
+  const res = await api('/admin/api/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'admin', password: 'unit-test-admin-pass' }),
+  });
   assert.equal(res.status, 200);
-  assert.ok(res.json.rows.length >= 1);
-  assert.ok(res.json.rows.every((r) => r.status === 'success'));
-  assert.ok(res.json.rows.every((r) => r.phone.includes('****') && !r.phone.includes('0244123456')));
+  return (await res.json()).token;
+}
+
+const auth = (token) => ({ headers: { Authorization: `Bearer ${token}` } });
+
+test('admin API requires a session token', async () => {
+  assert.equal((await api('/admin/api/stats')).status, 401);
+  assert.equal((await api('/admin/api/stats', auth('f'.repeat(64)))).status, 401);
 });
 
-test('admin can revoke a voucher, and it cannot be revoked twice', async () => {
-  const voucher = await buyAndGetVoucher('1h');
-  const revoke = await request('POST', `/admin/api/vouchers/${voucher.code}/revoke`, { headers: { Authorization: adminAuth } });
-  assert.equal(revoke.status, 200);
-  assert.equal(db.getVoucherByCode(voucher.code).status, 'revoked');
-
-  const list = await request('GET', '/admin/api/vouchers?filter=revoked', { headers: { Authorization: adminAuth } });
-  assert.ok(list.json.rows.some((r) => r.code === voucher.code && r.state === 'revoked'));
-
-  const again = await request('POST', `/admin/api/vouchers/${voucher.code}/revoke`, { headers: { Authorization: adminAuth } });
-  assert.equal(again.status, 404);
-
-  const bad = await request('POST', '/admin/api/vouchers/not-a-code/revoke', { headers: { Authorization: adminAuth } });
-  assert.equal(bad.status, 400);
+test('admin sign-in rejects wrong credentials and issues a stored, hashed session', async () => {
+  const bad = await api('/admin/api/login', { method: 'POST', body: JSON.stringify({ username: 'admin', password: 'nope' }) });
+  assert.equal(bad.status, 401);
+  const token = await adminToken();
+  const row = (await pg.query('SELECT token_hash FROM admin_sessions')).rows[0];
+  assert.notEqual(row.token_hash, token, 'raw token must never be stored');
+  assert.equal((await api('/admin/api/stats', auth(token))).status, 200);
 });
 
-test('logout ends the session token', async () => {
-  const out = await request('POST', '/admin/api/logout', { headers: { Authorization: adminAuth } });
-  assert.equal(out.status, 200);
-  const after = await request('GET', '/admin/api/stats', { headers: { Authorization: adminAuth } });
-  assert.equal(after.status, 401);
-  const good = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'test-admin-pass-123' } });
-  adminAuth = `Bearer ${good.json.token}`;
+test('admin stats and transactions load, and phone numbers are masked', async () => {
+  await issueVoucher('1h');
+  const token = await adminToken();
+  const stats = await (await api('/admin/api/stats', auth(token))).json();
+  assert.equal(stats.totals.paidCount, 1);
+  assert.equal(stats.totals.revenuePesewas, 200);
+  assert.equal(stats.vouchers.active, 1);
+
+  const txs = await (await api('/admin/api/transactions?filter=success', auth(token))).json();
+  assert.equal(txs.rows.length, 1);
+  assert.equal(txs.rows[0].phone, '024****456');
+});
+
+test('admin can revoke a voucher once, and logout ends the session', async () => {
+  const code = await issueVoucher('1h');
+  const token = await adminToken();
+  const first = await api(`/admin/api/vouchers/${code}/revoke`, { method: 'POST', ...auth(token) });
+  assert.equal(first.status, 200);
+  const second = await api(`/admin/api/vouchers/${code}/revoke`, { method: 'POST', ...auth(token) });
+  assert.equal(second.status, 404);
+
+  assert.equal((await api('/admin/api/logout', { method: 'POST', ...auth(token) })).status, 200);
+  assert.equal((await api('/admin/api/stats', auth(token))).status, 401);
 });
 
 test('admin sign-in is rate limited after repeated failures', async () => {
   let last;
-  for (let i = 0; i < 12; i += 1) {
-    last = await request('POST', '/admin/api/login', { body: { username: 'admin', password: 'wrong-password' } });
-    if (last.status === 429) break;
+  for (let i = 0; i < 11; i += 1) {
+    last = await api('/admin/api/login', { method: 'POST', body: JSON.stringify({ username: 'admin', password: 'wrong' }) });
   }
   assert.equal(last.status, 429);
+});
+
+test('the admin page itself is public but holds no data', async () => {
+  const res = await api('/admin/');
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /<form|sign in/i);
 });

@@ -1,22 +1,17 @@
 'use strict';
 
 /**
- * SQLite persistence layer (better-sqlite3).
+ * PostgreSQL persistence layer (Supabase in production).
  *
- * Tables:
- *   plans         – sellable packages (seeded on first run)
- *   transactions  – one row per payment attempt, keyed by Paystack reference
- *   vouchers      – one row per paid purchase; the code is what customers type
+ * All SQL lives here. The rest of the app calls the async functions below and never
+ * touches a driver directly. A driver is any object with:
+ *   query(sql, params) -> Promise<rows[]>
+ *   transaction(fn)    -> runs fn(tx) inside BEGIN/COMMIT, rolls back on throw
  *
- * All access goes through the exported functions so the rest of the app never
- * touches SQL directly. To move to PostgreSQL/Supabase later, re-implement these
- * functions against the new driver; the schema maps 1:1.
+ * Production uses `pg` (see createPgDriver). Tests use PGlite, an in-process Postgres.
  */
 
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
 
 // Excludes 0/O and 1/I/L to avoid misreading on printed or shared codes.
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
@@ -24,153 +19,115 @@ const VOUCHER_PREFIX = 'WIF-';
 const VOUCHER_BODY_LENGTH = 6;
 const VOUCHER_PATTERN = /^WIF-[2-9A-HJ-KM-NP-Z]{6}$/;
 
-const DEFAULT_PLANS = [
-  { id: '1h', name: '1 Hour', description: 'Quick Browse', duration_minutes: 60, price_pesewas: 200, sort_order: 1 },
-  { id: '3h', name: '3 Hours', description: 'Short Session', duration_minutes: 180, price_pesewas: 500, sort_order: 2 },
-  { id: '24h', name: '24 Hours', description: 'Daily Pass', duration_minutes: 1440, price_pesewas: 1000, sort_order: 3 },
-  { id: '7d', name: '7 Days', description: 'Weekly Pass', duration_minutes: 10080, price_pesewas: 4000, sort_order: 4 },
-  { id: '30d', name: '30 Days', description: 'Monthly Pass', duration_minutes: 43200, price_pesewas: 12000, sort_order: 5 },
-];
+let driver = null;
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS plans (
-  id               TEXT PRIMARY KEY,
-  name             TEXT NOT NULL,
-  description      TEXT NOT NULL DEFAULT '',
-  duration_minutes INTEGER NOT NULL CHECK (duration_minutes > 0),
-  price_pesewas    INTEGER NOT NULL CHECK (price_pesewas > 0),
-  active           INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-  sort_order       INTEGER NOT NULL DEFAULT 0
-);
+/* ───────────────────────────── Drivers ───────────────────────────── */
 
-CREATE TABLE IF NOT EXISTS vouchers (
-  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-  code                 TEXT NOT NULL UNIQUE,
-  plan_id              TEXT NOT NULL REFERENCES plans(id),
-  transaction_ref      TEXT UNIQUE,
-  duration_minutes     INTEGER NOT NULL,
-  status               TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
-  last_mac             TEXT,
-  last_ip              TEXT,
-  router_authorized_at TEXT,
-  created_at           TEXT NOT NULL,
-  expires_at           TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_vouchers_expires ON vouchers(expires_at);
-
-CREATE TABLE IF NOT EXISTS transactions (
-  id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  reference         TEXT NOT NULL UNIQUE,
-  plan_id           TEXT NOT NULL REFERENCES plans(id),
-  phone             TEXT NOT NULL,
-  email             TEXT,
-  mac               TEXT NOT NULL,
-  ip                TEXT NOT NULL,
-  ap                TEXT,
-  ssid              TEXT,
-  radio_id          TEXT,
-  link_login        TEXT,
-  link_orig         TEXT,
-  amount_pesewas    INTEGER NOT NULL,
-  currency          TEXT NOT NULL DEFAULT 'GHS',
-  status            TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'success', 'failed')),
-  paystack_status   TEXT,
-  access_code       TEXT,
-  authorization_url TEXT,
-  voucher_id        INTEGER REFERENCES vouchers(id),
-  created_at        TEXT NOT NULL,
-  updated_at        TEXT NOT NULL,
-  paid_at           TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_transactions_status ON transactions(status);
-`;
-
-let db = null;
-
-function nowIso() {
-  return new Date().toISOString();
+/** Production driver backed by node-postgres. */
+function createPgDriver(pool) {
+  return {
+    async query(sql, params = []) {
+      const result = await pool.query(sql, params);
+      return result.rows;
+    },
+    async transaction(fn) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const tx = { query: async (sql, params = []) => (await client.query(sql, params)).rows };
+        const result = await fn(tx);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    close: () => pool.end(),
+  };
 }
 
-/** Opens (or creates) the database, applies the schema and seeds default plans. */
-function init(dbPath) {
-  if (db) return db;
-  if (dbPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
-  }
-  db = new Database(dbPath);
-  if (dbPath !== ':memory:') db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-  db.exec(SCHEMA);
+/** In-process driver used by the test suite. */
+function createPgliteDriver(pglite) {
+  return {
+    async query(sql, params = []) {
+      return (await pglite.query(sql, params)).rows;
+    },
+    async transaction(fn) {
+      return pglite.transaction(async (t) =>
+        fn({ query: async (sql, params = []) => (await t.query(sql, params)).rows }));
+    },
+    close: () => pglite.close(),
+  };
+}
 
-  const count = db.prepare('SELECT COUNT(*) AS n FROM plans').get().n;
-  if (count === 0) {
-    const insert = db.prepare(`
-      INSERT INTO plans (id, name, description, duration_minutes, price_pesewas, active, sort_order)
-      VALUES (@id, @name, @description, @duration_minutes, @price_pesewas, 1, @sort_order)`);
-    db.transaction((rows) => rows.forEach((r) => insert.run(r)))(DEFAULT_PLANS);
-  }
-  return db;
+function setDriver(d) {
+  driver = d;
 }
 
 function conn() {
-  if (!db) throw new Error('Database not initialised. Call db.init() first.');
-  return db;
+  if (!driver) throw new Error('Database not initialised. Call db.setDriver() first.');
+  return driver;
 }
 
-function close() {
-  if (db) {
-    db.close();
-    db = null;
+async function closeDb() {
+  if (driver) {
+    await driver.close();
+    driver = null;
   }
 }
+
+const nowDate = () => new Date();
 
 /* ───────────────────────────── Plans ───────────────────────────── */
 
 function getActivePlans() {
-  return conn().prepare('SELECT * FROM plans WHERE active = 1 ORDER BY sort_order, duration_minutes').all();
+  return conn().query('SELECT * FROM plans WHERE active ORDER BY sort_order, duration_minutes');
 }
 
-function getPlan(planId) {
-  return conn().prepare('SELECT * FROM plans WHERE id = ? AND active = 1').get(planId) || null;
+async function getPlan(planId) {
+  const rows = await conn().query('SELECT * FROM plans WHERE id = $1 AND active', [planId]);
+  return rows[0] || null;
 }
 
 /* ─────────────────────────── Transactions ─────────────────────────── */
 
-function createPendingTransaction(data) {
-  const ts = nowIso();
-  conn()
-    .prepare(`
-      INSERT INTO transactions
-        (reference, plan_id, phone, email, mac, ip, ap, ssid, radio_id, link_login, link_orig,
-         amount_pesewas, currency, status, created_at, updated_at)
-      VALUES
-        (@reference, @plan_id, @phone, @email, @mac, @ip, @ap, @ssid, @radio_id, @link_login, @link_orig,
-         @amount_pesewas, @currency, 'pending', @ts, @ts)`)
-    .run({
-      email: null, ap: null, ssid: null, radio_id: null, link_login: null, link_orig: null,
-      ...data,
-      ts,
-    });
-  return getTransactionByReference(data.reference);
+async function createPendingTransaction(data) {
+  const rows = await conn().query(
+    `INSERT INTO transactions
+       (reference, plan_id, phone, email, mac, ip, ap, ssid, radio_id, link_login, link_orig,
+        amount_pesewas, currency, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending')
+     RETURNING *`,
+    [
+      data.reference, data.plan_id, data.phone, data.email || null, data.mac, data.ip,
+      data.ap || null, data.ssid || null, data.radio_id || null,
+      data.link_login || null, data.link_orig || null, data.amount_pesewas, data.currency || 'GHS',
+    ],
+  );
+  return rows[0];
 }
 
-function getTransactionByReference(reference) {
-  return conn().prepare('SELECT * FROM transactions WHERE reference = ?').get(reference) || null;
+async function getTransactionByReference(reference) {
+  const rows = await conn().query('SELECT * FROM transactions WHERE reference = $1', [reference]);
+  return rows[0] || null;
 }
 
-function setTransactionInitialized(reference, { accessCode, authorizationUrl }) {
-  conn()
-    .prepare('UPDATE transactions SET access_code = ?, authorization_url = ?, updated_at = ? WHERE reference = ?')
-    .run(accessCode || null, authorizationUrl || null, nowIso(), reference);
+async function setTransactionInitialized(reference, { accessCode, authorizationUrl }) {
+  await conn().query(
+    'UPDATE transactions SET access_code = $2, authorization_url = $3, updated_at = $4 WHERE reference = $1',
+    [reference, accessCode || null, authorizationUrl || null, nowDate()],
+  );
 }
 
-function markTransactionFailed(reference, paystackStatus) {
-  conn()
-    .prepare(`UPDATE transactions SET status = 'failed', paystack_status = ?, updated_at = ?
-              WHERE reference = ? AND status = 'pending'`)
-    .run(paystackStatus || null, nowIso(), reference);
+async function markTransactionFailed(reference, paystackStatus) {
+  await conn().query(
+    `UPDATE transactions SET status = 'failed', paystack_status = $2, updated_at = $3
+     WHERE reference = $1 AND status = 'pending'`,
+    [reference, paystackStatus || null, nowDate()],
+  );
 }
 
 /* ─────────────────────────── Vouchers ─────────────────────────── */
@@ -192,74 +149,158 @@ function isValidCodeFormat(code) {
   return VOUCHER_PATTERN.test(code);
 }
 
-function getVoucherByCode(code) {
-  return conn().prepare('SELECT * FROM vouchers WHERE code = ?').get(code) || null;
+async function getVoucherByCode(code) {
+  const rows = await conn().query('SELECT * FROM vouchers WHERE code = $1', [code]);
+  return rows[0] || null;
 }
 
-function getVoucherById(id) {
-  return conn().prepare('SELECT * FROM vouchers WHERE id = ?').get(id) || null;
+async function getVoucherById(id) {
+  const rows = await conn().query('SELECT * FROM vouchers WHERE id = $1', [id]);
+  return rows[0] || null;
+}
+
+/** Queues a router login. Runs inside whichever transaction the caller provides. */
+async function enqueueRouterJob(tx, { voucherId, mac, ip, ap, ssid, radioId, durationMinutes }) {
+  const rows = await tx.query(
+    `INSERT INTO router_jobs (voucher_id, mac, ip, ap, ssid, radio_id, duration_minutes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    [voucherId, mac, ip, ap || null, ssid || null, radioId || null, durationMinutes],
+  );
+  return rows[0];
 }
 
 /**
- * Atomically marks a transaction as paid and creates its voucher.
- * Idempotent: a repeat call returns the existing voucher with `created: false`.
- * @returns {{ transaction, voucher, created: boolean }}
+ * Atomically marks a transaction as paid, creates its voucher and queues the router login.
+ * Row locking makes this safe when the browser verify and the webhook arrive together:
+ * whichever runs second sees status 'success' and changes nothing.
+ * @returns {Promise<{ transaction, voucher, created: boolean }>}
  */
 function fulfilPayment(reference, { paystackStatus, paidAt }) {
-  const database = conn();
-  return database.transaction(() => {
-    const tx = getTransactionByReference(reference);
-    if (!tx) throw new Error(`Unknown transaction reference: ${reference}`);
+  return conn().transaction(async (tx) => {
+    const locked = await tx.query('SELECT * FROM transactions WHERE reference = $1 FOR UPDATE', [reference]);
+    const row = locked[0];
+    if (!row) throw new Error(`Unknown transaction reference: ${reference}`);
 
-    if (tx.status === 'success' && tx.voucher_id) {
-      return { transaction: tx, voucher: getVoucherById(tx.voucher_id), created: false };
+    if (row.status === 'success' && row.voucher_id) {
+      const [voucher] = await tx.query('SELECT * FROM vouchers WHERE id = $1', [row.voucher_id]);
+      return { transaction: row, voucher, created: false };
     }
-    if (tx.status === 'failed') throw new Error('Transaction already marked failed');
+    if (row.status === 'failed') throw new Error('Transaction already marked failed');
 
-    const plan = database.prepare('SELECT * FROM plans WHERE id = ?').get(tx.plan_id);
-    if (!plan) throw new Error(`Plan no longer exists: ${tx.plan_id}`);
+    const [plan] = await tx.query('SELECT * FROM plans WHERE id = $1', [row.plan_id]);
+    if (!plan) throw new Error(`Plan no longer exists: ${row.plan_id}`);
 
     let code;
     do {
       code = generateCode();
-    } while (database.prepare('SELECT 1 FROM vouchers WHERE code = ?').get(code));
+    } while ((await tx.query('SELECT 1 FROM vouchers WHERE code = $1', [code])).length > 0);
 
-    const ts = nowIso();
-    const expiresAt = new Date(Date.now() + plan.duration_minutes * 60 * 1000).toISOString();
-    const info = database
-      .prepare(`INSERT INTO vouchers
-                  (code, plan_id, transaction_ref, duration_minutes, status, last_mac, last_ip, created_at, expires_at)
-                VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)`)
-      .run(code, plan.id, reference, plan.duration_minutes, tx.mac, tx.ip, ts, expiresAt);
+    const now = nowDate();
+    const expiresAt = new Date(now.getTime() + plan.duration_minutes * 60 * 1000);
+    const [voucher] = await tx.query(
+      `INSERT INTO vouchers (code, plan_id, transaction_ref, duration_minutes, status, last_mac, last_ip, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8) RETURNING *`,
+      [code, plan.id, reference, plan.duration_minutes, row.mac, row.ip, now, expiresAt],
+    );
 
-    database
-      .prepare(`UPDATE transactions
-                SET status = 'success', paystack_status = ?, voucher_id = ?, paid_at = ?, updated_at = ?
-                WHERE reference = ?`)
-      .run(paystackStatus || 'success', info.lastInsertRowid, paidAt || ts, ts, reference);
+    const [updated] = await tx.query(
+      `UPDATE transactions SET status = 'success', paystack_status = $2, voucher_id = $3,
+              paid_at = $4, updated_at = $5
+       WHERE reference = $1 RETURNING *`,
+      [reference, paystackStatus || 'success', voucher.id, paidAt ? new Date(paidAt) : now, now],
+    );
 
-    return {
-      transaction: getTransactionByReference(reference),
-      voucher: getVoucherById(info.lastInsertRowid),
-      created: true,
-    };
-  })();
+    await enqueueRouterJob(tx, {
+      voucherId: voucher.id,
+      mac: row.mac,
+      ip: row.ip,
+      ap: row.ap,
+      ssid: row.ssid,
+      radioId: row.radio_id,
+      durationMinutes: plan.duration_minutes,
+    });
+
+    return { transaction: updated, voucher, created: true };
+  });
 }
 
-function markVoucherAuthorized(voucherId) {
-  conn().prepare('UPDATE vouchers SET router_authorized_at = ? WHERE id = ?').run(nowIso(), voucherId);
+/** Queues a fresh router login for an existing voucher (re-login after MAC/IP change). */
+function queueVoucherLogin(voucher, { mac, ip, ap, ssid, radioId }, now = Date.now()) {
+  const remaining = remainingMinutes(voucher, now);
+  if (remaining < 1) throw new Error('Voucher has no time left');
+  return conn().transaction(async (tx) => {
+    await tx.query('UPDATE vouchers SET last_mac = $2, last_ip = $3 WHERE id = $1', [voucher.id, mac, ip]);
+    return enqueueRouterJob(tx, {
+      voucherId: voucher.id,
+      mac,
+      ip,
+      ap,
+      ssid,
+      radioId,
+      durationMinutes: remaining,
+    });
+  });
 }
 
-/** Records the device currently using a voucher (used on re-login after MAC/IP change). */
-function bindVoucherToDevice(voucherId, mac, ip) {
-  conn().prepare('UPDATE vouchers SET last_mac = ?, last_ip = ? WHERE id = ?').run(mac, ip, voucherId);
+async function getRouterJob(id) {
+  const rows = await conn().query('SELECT * FROM router_jobs WHERE id = $1', [id]);
+  return rows[0] || null;
+}
+
+const JOB_LEASE_MS = 2 * 60 * 1000;
+
+/**
+ * Claims up to `limit` jobs for one worker. Uses SKIP LOCKED so several relays never
+ * pick the same job. A job stuck in 'running' longer than the lease is claimed again.
+ */
+async function claimRouterJobs(limit = 10, now = Date.now()) {
+  return conn().query(
+    `WITH claimed AS (
+       UPDATE router_jobs SET status = 'running', attempts = attempts + 1, updated_at = $2
+       WHERE id IN (
+         SELECT id FROM router_jobs
+         WHERE (status = 'pending' AND updated_at <= $4::timestamptz - (attempts * INTERVAL '15 seconds'))
+            OR (status = 'running' AND updated_at < $3)
+         ORDER BY created_at
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+       )
+       RETURNING *
+     )
+     SELECT c.*, v.code AS voucher_code, v.transaction_ref
+     FROM claimed c JOIN vouchers v ON v.id = c.voucher_id
+     ORDER BY c.created_at`,
+    [limit, new Date(now), new Date(now - JOB_LEASE_MS), new Date(now)],
+  );
+}
+
+async function completeRouterJob(job) {
+  await conn().transaction(async (tx) => {
+    const now = nowDate();
+    await tx.query(
+      "UPDATE router_jobs SET status = 'done', completed_at = $2, updated_at = $2, last_error = NULL WHERE id = $1",
+      [job.id, now],
+    );
+    await tx.query('UPDATE vouchers SET router_authorized_at = $2 WHERE id = $1', [job.voucher_id, now]);
+  });
+}
+
+/** Retries a failed attempt until MAX_JOB_ATTEMPTS, then marks the job failed. */
+const MAX_JOB_ATTEMPTS = 5;
+async function failRouterJob(job, errorMessage) {
+  const giveUp = job.attempts >= MAX_JOB_ATTEMPTS;
+  await conn().query(
+    'UPDATE router_jobs SET status = $2, last_error = $3, updated_at = $4 WHERE id = $1',
+    [job.id, giveUp ? 'failed' : 'pending', String(errorMessage).slice(0, 500), nowDate()],
+  );
+  // The attempt count is incremented on claim, so the backoff grows: 15 s, 30 s, 45 s, …
+  return { giveUp };
 }
 
 /** Test-only: forces a voucher's expiry into the past. Refuses outside NODE_ENV=test. */
-function expireVoucherForTests(code) {
+async function expireVoucherForTests(code) {
   if (process.env.NODE_ENV !== 'test') throw new Error('expireVoucherForTests is test-only');
-  conn().prepare('UPDATE vouchers SET expires_at = ? WHERE code = ?')
-    .run(new Date(Date.now() - 60 * 1000).toISOString(), code);
+  await conn().query('UPDATE vouchers SET expires_at = $2 WHERE code = $1', [code, new Date(Date.now() - 60 * 1000)]);
 }
 
 function isVoucherExpired(voucher, now = Date.now()) {
@@ -273,102 +314,153 @@ function remainingMinutes(voucher, now = Date.now()) {
   return Math.max(1, Math.floor(ms / 60000));
 }
 
-/* ───────────────────────────── Admin queries ───────────────────────────── */
+/* ───────────────────────────── Admin ───────────────────────────── */
 
-function startOfTodayIso() {
+function startOfTodayUtc() {
   const d = new Date();
   d.setUTCHours(0, 0, 0, 0);
-  return d.toISOString();
+  return d;
 }
 
 /** Aggregate figures for the dashboard header cards and the per-plan table. */
-function getDashboardStats() {
+async function getDashboardStats() {
   const database = conn();
-  const totals = database.prepare(`
-    SELECT
-      SUM(CASE WHEN status = 'success' THEN amount_pesewas END) AS revenue_pesewas,
-      SUM(CASE WHEN status = 'success' AND paid_at >= @today THEN amount_pesewas END) AS revenue_today_pesewas,
-      SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) AS paid_count,
-      SUM(CASE WHEN status = 'success' AND paid_at >= @today THEN 1 ELSE 0 END) AS paid_today_count,
-      SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-      SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count
-    FROM transactions`).get({ today: startOfTodayIso() });
-
-  const vouchers = database.prepare(`
-    SELECT
-      SUM(CASE WHEN status = 'active' AND expires_at > @now THEN 1 ELSE 0 END) AS active_count,
-      SUM(CASE WHEN status = 'revoked' THEN 1 ELSE 0 END) AS revoked_count,
-      COUNT(*) AS total_count
-    FROM vouchers`).get({ now: nowIso() });
-
-  const byPlan = database.prepare(`
-    SELECT p.id, p.name, COUNT(t.id) AS sold, SUM(t.amount_pesewas) AS revenue_pesewas
-    FROM plans p
-    LEFT JOIN transactions t ON t.plan_id = p.id AND t.status = 'success'
-    GROUP BY p.id
-    ORDER BY p.sort_order`).all();
-
+  const [totals] = await database.query(
+    `SELECT
+       SUM(CASE WHEN status = 'success' THEN amount_pesewas END) AS revenue_pesewas,
+       SUM(CASE WHEN status = 'success' AND paid_at >= $1 THEN amount_pesewas END) AS revenue_today_pesewas,
+       COUNT(*) FILTER (WHERE status = 'success') AS paid_count,
+       COUNT(*) FILTER (WHERE status = 'success' AND paid_at >= $1) AS paid_today_count,
+       COUNT(*) FILTER (WHERE status = 'pending') AS pending_count,
+       COUNT(*) FILTER (WHERE status = 'failed') AS failed_count
+     FROM transactions`,
+    [startOfTodayUtc()],
+  );
+  const [vouchers] = await database.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE status = 'active' AND expires_at > $1) AS active_count,
+       COUNT(*) FILTER (WHERE status = 'revoked') AS revoked_count,
+       COUNT(*) AS total_count
+     FROM vouchers`,
+    [nowDate()],
+  );
+  const byPlan = await database.query(
+    `SELECT p.id, p.name, COUNT(t.id) AS sold, COALESCE(SUM(t.amount_pesewas), 0) AS revenue_pesewas
+     FROM plans p
+     LEFT JOIN transactions t ON t.plan_id = p.id AND t.status = 'success'
+     GROUP BY p.id, p.name, p.sort_order
+     ORDER BY p.sort_order`,
+  );
   return { totals, vouchers, byPlan };
 }
 
 /** Transactions, newest first. filter: all | pending | success | failed */
 function listTransactions({ filter = 'all', limit = 50, offset = 0 } = {}) {
-  const params = { limit, offset };
+  const params = [limit, offset];
   let where = '';
   if (filter !== 'all') {
-    where = 'WHERE t.status = @status';
-    params.status = filter;
+    where = 'WHERE t.status = $3';
+    params.push(filter);
   }
-  return conn().prepare(`
-    SELECT t.reference, t.status, t.phone, t.mac, t.ip, t.amount_pesewas, t.paystack_status,
-           t.created_at, t.paid_at, p.name AS plan_name, v.code AS voucher_code
-    FROM transactions t
-    JOIN plans p ON p.id = t.plan_id
-    LEFT JOIN vouchers v ON v.id = t.voucher_id
-    ${where}
-    ORDER BY t.created_at DESC, t.id DESC
-    LIMIT @limit OFFSET @offset`).all(params);
+  return conn().query(
+    `SELECT t.reference, t.status, t.phone, t.mac, t.ip, t.amount_pesewas, t.paystack_status,
+            t.created_at, t.paid_at, p.name AS plan_name, v.code AS voucher_code
+     FROM transactions t
+     JOIN plans p ON p.id = t.plan_id
+     LEFT JOIN vouchers v ON v.id = t.voucher_id
+     ${where}
+     ORDER BY t.created_at DESC, t.id DESC
+     LIMIT $1 OFFSET $2`,
+    params,
+  );
 }
 
 /** Vouchers, newest first, with a computed state. filter: all | active | expired | revoked */
 function listVouchers({ filter = 'all', limit = 50, offset = 0 } = {}) {
-  const now = nowIso();
   const stateSql = `CASE WHEN v.status = 'revoked' THEN 'revoked'
-                         WHEN v.expires_at <= @now THEN 'expired'
+                         WHEN v.expires_at <= $3 THEN 'expired'
                          ELSE 'active' END`;
-  const params = { limit, offset, now };
+  const params = [limit, offset, nowDate()];
   let where = '';
   if (filter !== 'all') {
-    where = `WHERE ${stateSql} = @state`;
-    params.state = filter;
+    where = `WHERE ${stateSql} = $4`;
+    params.push(filter);
   }
-  return conn().prepare(`
-    SELECT v.code, v.duration_minutes, v.last_mac, v.last_ip, v.created_at, v.expires_at,
-           v.router_authorized_at, ${stateSql} AS state,
-           p.name AS plan_name, t.phone, t.reference
-    FROM vouchers v
-    JOIN plans p ON p.id = v.plan_id
-    LEFT JOIN transactions t ON t.voucher_id = v.id
-    ${where}
-    ORDER BY v.created_at DESC, v.id DESC
-    LIMIT @limit OFFSET @offset`).all(params);
+  return conn().query(
+    `SELECT v.code, v.duration_minutes, v.last_mac, v.last_ip, v.created_at, v.expires_at,
+            v.router_authorized_at, ${stateSql} AS state,
+            p.name AS plan_name, t.phone, t.reference
+     FROM vouchers v
+     JOIN plans p ON p.id = v.plan_id
+     LEFT JOIN transactions t ON t.voucher_id = v.id
+     ${where}
+     ORDER BY v.created_at DESC, v.id DESC
+     LIMIT $1 OFFSET $2`,
+    params,
+  );
 }
 
 /** Revokes an active voucher so it can no longer be used to reconnect. Returns true if changed. */
-function revokeVoucher(code) {
-  const info = conn()
-    .prepare("UPDATE vouchers SET status = 'revoked' WHERE code = ? AND status = 'active'")
-    .run(code);
-  return info.changes > 0;
+async function revokeVoucher(code) {
+  const rows = await conn().query(
+    "UPDATE vouchers SET status = 'revoked' WHERE code = $1 AND status = 'active' RETURNING id",
+    [code],
+  );
+  return rows.length > 0;
+}
+
+async function createAdminSession(tokenHash, expiresAt) {
+  await conn().query('DELETE FROM admin_sessions WHERE expires_at < $1', [nowDate()]);
+  await conn().query('INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, $2)', [tokenHash, expiresAt]);
+}
+
+async function isAdminSessionValid(tokenHash) {
+  const rows = await conn().query(
+    'SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > $2',
+    [tokenHash, nowDate()],
+  );
+  return rows.length > 0;
+}
+
+async function deleteAdminSession(tokenHash) {
+  await conn().query('DELETE FROM admin_sessions WHERE token_hash = $1', [tokenHash]);
+}
+
+/* ─────────────────────────── Rate limiting ─────────────────────────── */
+
+/** Hits in the current fixed window for `key` (0 if none). */
+async function peekRateLimit(key, windowMs, now = Date.now()) {
+  const rows = await conn().query(
+    'SELECT hits, window_start FROM rate_limits WHERE key = $1',
+    [key],
+  );
+  const row = rows[0];
+  if (!row || new Date(row.window_start).getTime() <= now - windowMs) return 0;
+  return Number(row.hits);
+}
+
+/** Records one hit for `key` and returns the hit count in the current window. */
+async function recordRateLimitHit(key, windowMs, now = Date.now()) {
+  const rows = await conn().query(
+    `INSERT INTO rate_limits (key, window_start, hits) VALUES ($1, $2, 1)
+     ON CONFLICT (key) DO UPDATE SET
+       window_start = CASE WHEN rate_limits.window_start <= $3 THEN $2 ELSE rate_limits.window_start END,
+       hits         = CASE WHEN rate_limits.window_start <= $3 THEN 1 ELSE rate_limits.hits + 1 END
+     RETURNING hits`,
+    [key, new Date(now), new Date(now - windowMs)],
+  );
+  return Number(rows[0].hits);
+}
+
+async function clearRateLimit(key) {
+  await conn().query('DELETE FROM rate_limits WHERE key = $1', [key]);
 }
 
 module.exports = {
-  getDashboardStats,
-  listTransactions,
-  listVouchers,
-  revokeVoucher,
-  init,
-  close,
+  createPgDriver,
+  createPgliteDriver,
+  setDriver,
+  closeDb,
   getActivePlans,
   getPlan,
   createPendingTransaction,
@@ -376,8 +468,11 @@ module.exports = {
   setTransactionInitialized,
   markTransactionFailed,
   fulfilPayment,
-  markVoucherAuthorized,
-  bindVoucherToDevice,
+  queueVoucherLogin,
+  getRouterJob,
+  claimRouterJobs,
+  completeRouterJob,
+  failRouterJob,
   getVoucherByCode,
   getVoucherById,
   normalizeCode,
@@ -385,5 +480,15 @@ module.exports = {
   isVoucherExpired,
   remainingMinutes,
   expireVoucherForTests,
-  DEFAULT_PLANS,
+  getDashboardStats,
+  listTransactions,
+  listVouchers,
+  revokeVoucher,
+  createAdminSession,
+  isAdminSessionValid,
+  deleteAdminSession,
+  peekRateLimit,
+  recordRateLimitHit,
+  clearRateLimit,
+  MAX_JOB_ATTEMPTS,
 };

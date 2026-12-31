@@ -3,12 +3,12 @@
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
-const rateLimit = require('express-rate-limit');
 
 const { config, validateConfig } = require('./config');
 const db = require('./db');
+const { initDatabase, closeDatabase } = require('./db/pool');
 const paystack = require('./paystack');
-const routerService = require('./routerService');
+const { startWorker } = require('./relayWorker');
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const ADMIN_DIR = path.join(__dirname, 'admin');
@@ -22,6 +22,11 @@ const MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
 const IPV4_RE = /^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const REFERENCE_RE = /^[A-Za-z0-9_.=-]{6,100}$/;
+const ROUTER_WAIT_MS = Number(process.env.ROUTER_WAIT_MS) || 12000;
+
+/** Wraps an async Express handler so rejections reach the error middleware. */
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /* ───────────────────────────── Validation ───────────────────────────── */
 
@@ -86,10 +91,10 @@ function newReference() {
   return `WIFI-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
 }
 
-/* ───────────────────────────── Concurrency ───────────────────────────── */
+/* ───────────────────────────── Concurrency & fulfilment ───────────────────────────── */
 
-// Serialises work per payment reference so a browser verify and a webhook arriving
-// together cannot both authorize or race on the database.
+// Serialises work per payment reference inside this process. Cross-instance safety
+// comes from the row lock in db.fulfilPayment.
 const locks = new Map();
 function withLock(key, fn) {
   const prev = locks.get(key) || Promise.resolve();
@@ -103,41 +108,17 @@ function withLock(key, fn) {
 }
 
 /**
- * Ensures a paid voucher is live on the router. Only contacts the router when the
- * voucher has not been authorized yet. Throws on router failure so the caller can retry.
- */
-async function ensureRouterAuthorized(transaction, voucher) {
-  if (voucher.router_authorized_at) return false;
-  const remaining = db.remainingMinutes(voucher);
-  if (remaining < 1) return false;
-  await routerService.authorizeClient({
-    mac: transaction.mac,
-    ip: transaction.ip,
-    durationMinutes: remaining,
-    voucherCode: voucher.code,
-    reference: transaction.reference,
-    ap: transaction.ap,
-    ssid: transaction.ssid,
-    radioId: transaction.radio_id,
-  });
-  db.markVoucherAuthorized(voucher.id);
-  return true;
-}
-
-/**
- * Verifies with Paystack and, if paid, fulfils and authorizes. Used by the browser
- * verify route and by the webhook (which re-verifies rather than trusting the body).
+ * Verifies with Paystack and, if paid, fulfils: creates the voucher and queues the
+ * router login for the relay. Used by the browser verify route and by the webhook,
+ * which re-verifies rather than trusting the request body.
  * @returns {Promise<'success'|'failed'|'pending'>}
  */
 async function reconcileWithPaystack(reference) {
   return withLock(reference, async () => {
-    const tx = db.getTransactionByReference(reference);
+    const tx = await db.getTransactionByReference(reference);
     if (!tx) return 'failed';
 
-    if (tx.status === 'success' && tx.voucher_id) {
-      await ensureRouterAuthorized(tx, db.getVoucherById(tx.voucher_id));
-      return 'success';
-    }
+    if (tx.status === 'success' && tx.voucher_id) return 'success';
 
     const data = await paystack.verifyTransaction(reference);
     const paidOk = data.status === 'success'
@@ -145,24 +126,57 @@ async function reconcileWithPaystack(reference) {
       && String(data.currency).toUpperCase() === 'GHS';
 
     if (paidOk) {
-      const result = db.fulfilPayment(reference, {
+      const result = await db.fulfilPayment(reference, {
         paystackStatus: data.status,
         paidAt: data.paid_at || undefined,
       });
       if (result.created) console.log(`[pay] ${reference} paid; voucher ${result.voucher.code} issued`);
-      await ensureRouterAuthorized(result.transaction, result.voucher);
       return 'success';
     }
 
     if (data.status === 'failed' || data.status === 'reversed') {
-      db.markTransactionFailed(reference, data.status);
+      await db.markTransactionFailed(reference, data.status);
       return 'failed';
     }
     return 'pending';
   });
 }
 
-/* ───────────────────────────── App factory ───────────────────────────── */
+/** Polls the router job until the relay finishes it, or the wait budget runs out. */
+async function waitForRouterJob(jobId, timeoutMs = ROUTER_WAIT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  let job = await db.getRouterJob(jobId);
+  while (job && job.status !== 'done' && job.status !== 'failed' && Date.now() < deadline) {
+    await sleep(500);
+    job = await db.getRouterJob(jobId);
+  }
+  return job;
+}
+
+/* ───────────────────────────── Rate limiting (database-backed) ───────────────────────────── */
+
+/**
+ * Fixed-window limiter whose counters live in Postgres, so every serverless instance
+ * shares them. countAll=true counts each request. countAll=false counts only the
+ * requests the handler reports as failed via req.countFailure().
+ */
+function rateLimit({ name, windowMs, limit, message, countAll = true }) {
+  return wrap(async (req, res, next) => {
+    const key = `${name}:${req.ip}`;
+    if (countAll) {
+      const hits = await db.recordRateLimitHit(key, windowMs);
+      if (hits > limit) {
+        return res.status(429).json({ error: message });
+      }
+      return next();
+    }
+    const hits = await db.peekRateLimit(key, windowMs);
+    if (hits >= limit) return res.status(429).json({ error: message });
+    req.countFailure = () => db.recordRateLimitHit(key, windowMs);
+    req.clearFailures = () => db.clearRateLimit(key);
+    return next();
+  });
+}
 
 /* ───────────────────────────── Admin dashboard ───────────────────────────── */
 
@@ -171,16 +185,14 @@ const ADMIN_FILTERS = {
   vouchers: ['all', 'active', 'expired', 'revoked'],
 };
 
+const ADMIN_SESSION_MS = 12 * 60 * 60 * 1000;
+
 function safeEqual(a, b) {
   // Hash both sides first so the comparison takes constant time regardless of length.
   const x = crypto.createHash('sha256').update(String(a)).digest();
   const y = crypto.createHash('sha256').update(String(b)).digest();
   return crypto.timingSafeEqual(x, y);
 }
-
-/** HTTP Basic auth for the dashboard. Disabled entirely when ADMIN_PASSWORD is empty. */
-const ADMIN_SESSION_MS = 12 * 60 * 60 * 1000;
-const adminSessions = new Map(); // token -> expiry timestamp (ms), held in memory
 
 function checkAdminCredentials(username, password) {
   if (!config.admin.password) return false;
@@ -190,13 +202,12 @@ function checkAdminCredentials(username, password) {
   return userOk && passOk;
 }
 
-function issueAdminToken() {
-  const now = Date.now();
-  for (const [token, expiry] of adminSessions) {
-    if (expiry < now) adminSessions.delete(token);
-  }
+const hashToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
+/** Creates a random session token. Only its SHA-256 hash is stored in the database. */
+async function issueAdminToken() {
   const token = crypto.randomBytes(32).toString('hex');
-  adminSessions.set(token, now + ADMIN_SESSION_MS);
+  await db.createAdminSession(hashToken(token), new Date(Date.now() + ADMIN_SESSION_MS));
   return token;
 }
 
@@ -206,25 +217,13 @@ function bearerToken(req) {
 }
 
 /** Requires a valid session token for the dashboard API. Tokens expire after 12 hours. */
-function adminAuth(req, res, next) {
+const adminAuth = wrap(async (req, res, next) => {
   if (!config.admin.password) {
-    return res.status(503).json({ error: 'Admin dashboard is disabled. Set ADMIN_PASSWORD in .env and restart.' });
+    return res.status(503).json({ error: 'Admin dashboard is disabled. Set ADMIN_PASSWORD and redeploy.' });
   }
   const token = bearerToken(req);
-  const expiry = token ? adminSessions.get(token) : undefined;
-  if (expiry && expiry > Date.now()) return next();
-  if (token) adminSessions.delete(token);
+  if (token && (await db.isAdminSessionValid(hashToken(token)))) return next();
   return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
-}
-
-// Only failed sign-ins count, so a signed-in dashboard never gets throttled.
-const adminAuthLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 10,
-  skipSuccessfulRequests: true,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: 'Too many failed sign-in attempts. Try again in 15 minutes.',
 });
 
 function pageParams(query) {
@@ -239,9 +238,7 @@ function maskPhone(phone) {
   return phone.length > 6 ? `${phone.slice(0, 3)}****${phone.slice(-3)}` : '****';
 }
 
-function nz(value) {
-  return value == null ? 0 : Number(value);
-}
+const nz = (value) => (value == null ? 0 : Number(value));
 
 function createAdminRouter() {
   const router = express.Router();
@@ -249,27 +246,35 @@ function createAdminRouter() {
   // The page holds no data; every /api route below requires a valid session token.
   router.get('/', (req, res) => res.sendFile(path.join(ADMIN_DIR, 'index.html')));
 
-  router.post('/api/login', adminAuthLimiter, (req, res) => {
+  router.post('/api/login', rateLimit({
+    name: 'admin-login',
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    countAll: false,
+    message: 'Too many failed sign-in attempts. Try again in 15 minutes.',
+  }), wrap(async (req, res) => {
     if (!config.admin.password) {
       return res.status(503).json({ error: 'Admin dashboard is disabled.' });
     }
     const { username, password } = req.body || {};
     if (!checkAdminCredentials(String(username || ''), String(password || ''))) {
+      await req.countFailure();
       return res.status(401).json({ error: 'Incorrect username or password.' });
     }
-    return res.json({ token: issueAdminToken(), expiresInHours: ADMIN_SESSION_MS / 3600000 });
-  });
+    await req.clearFailures();
+    return res.json({ token: await issueAdminToken(), expiresInHours: ADMIN_SESSION_MS / 3600000 });
+  }));
 
   router.use(adminAuth);
 
-  router.post('/api/logout', (req, res) => {
+  router.post('/api/logout', wrap(async (req, res) => {
     const token = bearerToken(req);
-    if (token) adminSessions.delete(token);
+    if (token) await db.deleteAdminSession(hashToken(token));
     res.json({ ok: true });
-  });
+  }));
 
-  router.get('/api/stats', (req, res) => {
-    const { totals, vouchers, byPlan } = db.getDashboardStats();
+  router.get('/api/stats', wrap(async (req, res) => {
+    const { totals, vouchers, byPlan } = await db.getDashboardStats();
     res.json({
       totals: {
         revenuePesewas: nz(totals.revenue_pesewas),
@@ -291,11 +296,11 @@ function createAdminRouter() {
         revenuePesewas: nz(p.revenue_pesewas),
       })),
     });
-  });
+  }));
 
-  router.get('/api/transactions', (req, res) => {
+  router.get('/api/transactions', wrap(async (req, res) => {
     const filter = ADMIN_FILTERS.transactions.includes(req.query.filter) ? req.query.filter : 'all';
-    const rows = db.listTransactions({ filter, ...pageParams(req.query) });
+    const rows = await db.listTransactions({ filter, ...pageParams(req.query) });
     res.json({
       rows: rows.map((r) => ({
         reference: r.reference,
@@ -311,11 +316,11 @@ function createAdminRouter() {
         voucherCode: r.voucher_code,
       })),
     });
-  });
+  }));
 
-  router.get('/api/vouchers', (req, res) => {
+  router.get('/api/vouchers', wrap(async (req, res) => {
     const filter = ADMIN_FILTERS.vouchers.includes(req.query.filter) ? req.query.filter : 'all';
-    const rows = db.listVouchers({ filter, ...pageParams(req.query) });
+    const rows = await db.listVouchers({ filter, ...pageParams(req.query) });
     res.json({
       rows: rows.map((v) => ({
         code: v.code,
@@ -331,26 +336,28 @@ function createAdminRouter() {
         reference: v.reference,
       })),
     });
-  });
+  }));
 
-  router.post('/api/vouchers/:code/revoke', (req, res) => {
+  router.post('/api/vouchers/:code/revoke', wrap(async (req, res) => {
     const code = db.normalizeCode(req.params.code);
     if (!db.isValidCodeFormat(code)) return res.status(400).json({ error: 'Invalid voucher code' });
-    if (!db.revokeVoucher(code)) {
+    if (!(await db.revokeVoucher(code))) {
       return res.status(404).json({ error: 'No active voucher with that code' });
     }
     console.log(`[admin] voucher ${code} revoked`);
     return res.json({ ok: true, code });
-  });
+  }));
 
   router.use((req, res) => res.status(404).json({ error: 'Not found' }));
   return router;
 }
 
+/* ───────────────────────────── App factory ───────────────────────────── */
+
 function createApp() {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1); // behind Nginx: rate limits use X-Forwarded-For
+  app.set('trust proxy', 1); // behind Vercel / Nginx: rate limits use the forwarded client IP
   app.use((req, res, next) => {
     res.set('X-Content-Type-Options', 'nosniff');
     res.set('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -358,7 +365,7 @@ function createApp() {
   });
 
   // Webhook needs the raw body for HMAC verification, so it is mounted before express.json().
-  app.post('/api/pay/webhook', express.raw({ type: '*/*', limit: '256kb' }), async (req, res) => {
+  app.post('/api/pay/webhook', express.raw({ type: '*/*', limit: '256kb' }), wrap(async (req, res) => {
     if (!paystack.isValidWebhookSignature(req.body, req.get('x-paystack-signature'))) {
       return res.status(401).json({ error: 'Invalid signature' });
     }
@@ -375,7 +382,7 @@ function createApp() {
     }
 
     const reference = String(event.data.reference);
-    if (!REFERENCE_RE.test(reference) || !db.getTransactionByReference(reference)) {
+    if (!REFERENCE_RE.test(reference) || !(await db.getTransactionByReference(reference))) {
       console.warn(`[webhook] unknown reference ignored: ${reference.slice(0, 40)}`);
       return res.status(200).json({ received: true, ignored: true });
     }
@@ -384,41 +391,42 @@ function createApp() {
       const status = await reconcileWithPaystack(reference);
       return res.status(200).json({ received: true, status });
     } catch (err) {
-      // 500 makes Paystack retry, so a router outage cannot lose a payment.
+      // 500 makes Paystack retry, so a transient database or Paystack outage cannot lose a payment.
       console.error(`[webhook] ${reference} processing failed:`, err.message);
       return res.status(500).json({ error: 'Processing failed, will retry' });
     }
-  });
+  }));
 
   app.use(express.json({ limit: '16kb' }));
   app.use(express.static(PUBLIC_DIR, { index: 'index.html', extensions: ['html'] }));
 
   const payLimiter = rateLimit({
+    name: 'pay',
     windowMs: 10 * 60 * 1000,
     limit: 30,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many payment attempts. Please wait a few minutes and try again.' },
+    message: 'Too many payment attempts. Please wait a few minutes and try again.',
   });
 
   const voucherLoginLimiter = rateLimit({
+    name: 'voucher-login',
     windowMs: 15 * 60 * 1000,
     limit: 10,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { error: 'Too many voucher attempts. Please wait 15 minutes and try again.' },
+    message: 'Too many voucher attempts. Please wait 15 minutes and try again.',
   });
 
   /* ── Config & plans ── */
 
-  app.get('/api/health', (req, res) => res.json({ ok: true, router: config.router.type }));
+  app.get('/api/health', wrap(async (req, res) => {
+    await db.getActivePlans();
+    res.json({ ok: true, router: config.router.type, relayInProcess: config.relay.inProcess });
+  }));
 
   app.get('/api/config', (req, res) => {
     res.json({ hotspotName: config.hotspotName, paystackPublicKey: config.paystack.publicKey });
   });
 
-  app.get('/api/plans', (req, res) => {
-    const plans = db.getActivePlans().map((p) => ({
+  app.get('/api/plans', wrap(async (req, res) => {
+    const plans = (await db.getActivePlans()).map((p) => ({
       id: p.id,
       name: p.name,
       description: p.description,
@@ -428,14 +436,14 @@ function createApp() {
       unlimited: true,
     }));
     res.json({ plans });
-  });
+  }));
 
   /* ── Payments ── */
 
-  app.post('/api/pay/initialize', payLimiter, async (req, res) => {
+  app.post('/api/pay/initialize', payLimiter, wrap(async (req, res) => {
     try {
       const body = req.body || {};
-      const plan = db.getPlan(String(body.planId || ''));
+      const plan = await db.getPlan(String(body.planId || ''));
       if (!plan) throw new ValidationError('Please choose a plan.');
       const { phone, provider } = normalizeGhanaPhone(body.phone);
       const email = body.email ? String(body.email).trim().slice(0, 120) : '';
@@ -445,7 +453,7 @@ function createApp() {
       const ip = normalizeIp(body.ipAddress || body.ip);
       const reference = newReference();
 
-      db.createPendingTransaction({
+      await db.createPendingTransaction({
         reference,
         plan_id: plan.id,
         phone,
@@ -470,12 +478,12 @@ function createApp() {
           metadata: { plan_id: plan.id, mac, ip, phone, hotspot: config.hotspotName },
         });
       } catch (err) {
-        db.markTransactionFailed(reference, 'initialize_error');
+        await db.markTransactionFailed(reference, 'initialize_error');
         console.error(`[pay] initialize failed for ${reference}:`, err.message);
         return res.status(502).json({ error: 'Payment could not be started right now. Please try again in a moment.' });
       }
 
-      db.setTransactionInitialized(reference, {
+      await db.setTransactionInitialized(reference, {
         accessCode: init.access_code,
         authorizationUrl: init.authorization_url,
       });
@@ -491,15 +499,15 @@ function createApp() {
       console.error('[pay] initialize error:', err);
       return res.status(500).json({ error: 'Something went wrong. Please try again.' });
     }
-  });
+  }));
 
   /**
    * Paystack redirects the browser here after payment. Verifies with Paystack, issues
-   * the voucher, authorizes the device, then sends the user to success.html.
+   * the voucher and queues the router login, then sends the user to success.html.
    */
-  app.get('/api/pay/verify', async (req, res) => {
+  app.get('/api/pay/verify', wrap(async (req, res) => {
     const reference = String(req.query.reference || req.query.trxref || '');
-    if (!REFERENCE_RE.test(reference) || !db.getTransactionByReference(reference)) {
+    if (!REFERENCE_RE.test(reference) || !(await db.getTransactionByReference(reference))) {
       return res.redirect('/index.html?payment=error&message=' + encodeURIComponent('We could not find that payment.'));
     }
     try {
@@ -509,21 +517,21 @@ function createApp() {
       }
       return res.redirect(`/success.html?reference=${encodeURIComponent(reference)}`);
     } catch (err) {
-      // Paystack or router unreachable right now: the webhook completes the flow and
+      // Paystack unreachable right now: the webhook completes the flow and
       // success.html keeps polling until it does.
       console.error(`[verify] ${reference}:`, err.message);
       return res.redirect(`/success.html?reference=${encodeURIComponent(reference)}`);
     }
-  });
+  }));
 
   /** Read-only receipt for success.html. Reveals the voucher only once paid. */
-  app.get('/api/pay/receipt', (req, res) => {
+  app.get('/api/pay/receipt', wrap(async (req, res) => {
     const reference = String(req.query.reference || '');
     if (!REFERENCE_RE.test(reference)) return res.status(400).json({ error: 'Invalid reference' });
-    const tx = db.getTransactionByReference(reference);
+    const tx = await db.getTransactionByReference(reference);
     if (!tx) return res.status(404).json({ error: 'Payment not found' });
 
-    const plan = db.getPlan(tx.plan_id);
+    const plan = await db.getPlan(tx.plan_id);
     const base = {
       reference,
       status: tx.status,
@@ -533,7 +541,7 @@ function createApp() {
     };
     if (tx.status !== 'success' || !tx.voucher_id) return res.json(base);
 
-    const voucher = db.getVoucherById(tx.voucher_id);
+    const voucher = await db.getVoucherById(tx.voucher_id);
     return res.json({
       ...base,
       voucherCode: voucher.code,
@@ -541,11 +549,11 @@ function createApp() {
       expiresAt: voucher.expires_at,
       online: Boolean(voucher.router_authorized_at),
     });
-  });
+  }));
 
   /* ── Voucher re-login ── */
 
-  app.post('/api/voucher/login', voucherLoginLimiter, async (req, res) => {
+  app.post('/api/voucher/login', voucherLoginLimiter, wrap(async (req, res) => {
     try {
       const body = req.body || {};
       const code = db.normalizeCode(body.voucherCode || body.code);
@@ -553,7 +561,7 @@ function createApp() {
       const mac = normalizeMac(body.macAddress || body.mac);
       const ip = normalizeIp(body.ipAddress || body.ip);
 
-      const voucher = db.getVoucherByCode(code);
+      const voucher = await db.getVoucherByCode(code);
       if (!voucher || voucher.status !== 'active') {
         return res.status(404).json({ error: 'Voucher not found. Check the code and try again.' });
       }
@@ -562,37 +570,38 @@ function createApp() {
       }
 
       const remaining = db.remainingMinutes(voucher);
-      await routerService.authorizeClient({
+      const job = await db.queueVoucherLogin(voucher, {
         mac,
         ip,
-        durationMinutes: remaining,
-        voucherCode: voucher.code,
-        reference: voucher.transaction_ref,
         ap: optionalText(body.ap, 32),
         ssid: optionalText(body.ssid, 64),
         radioId: optionalText(body.radioId, 8),
       });
-      db.bindVoucherToDevice(voucher.id, mac, ip);
-      db.markVoucherAuthorized(voucher.id);
-      console.log(`[voucher] ${voucher.code} re-authorized for ${mac} (${remaining} min left)`);
+      const finished = await waitForRouterJob(job.id);
 
-      return res.json({
-        ok: true,
-        message: "You're online. Enjoy your browsing!",
-        expiresAt: voucher.expires_at,
-        remainingMinutes: remaining,
-        startBrowsingUrl: optionalHttpUrl(body.linkOrig) || DEFAULT_START_BROWSING_URL,
+      if (finished && finished.status === 'done') {
+        console.log(`[voucher] ${voucher.code} re-authorized for ${mac} (${remaining} min left)`);
+        return res.json({
+          ok: true,
+          message: "You're online. Enjoy your browsing!",
+          expiresAt: voucher.expires_at,
+          remainingMinutes: remaining,
+          startBrowsingUrl: optionalHttpUrl(body.linkOrig) || DEFAULT_START_BROWSING_URL,
+        });
+      }
+      if (finished && finished.status === 'failed') {
+        return res.status(502).json({ error: 'We could not connect you to the network. Please try again shortly.' });
+      }
+      // Still queued: the relay has not picked it up yet. The job completes in the background.
+      return res.status(503).json({
+        error: 'Connecting you now. If you are not online in a moment, press Connect again.',
       });
     } catch (err) {
       if (err instanceof ValidationError) return res.status(400).json({ error: err.message });
-      if (err instanceof routerService.RouterError) {
-        console.error('[voucher] router error:', err.message, err.cause ? err.cause.message : '');
-        return res.status(502).json({ error: err.message });
-      }
       console.error('[voucher] error:', err);
       return res.status(500).json({ error: 'Something went wrong. Please try again.' });
     }
-  });
+  }));
 
   /* ── Admin dashboard (authenticated) ── */
 
@@ -627,10 +636,15 @@ function start() {
     console.error('Fix .env (see .env.example) and restart.');
     process.exit(1);
   }
-  db.init(config.dbPath);
+  initDatabase();
   const server = createApp().listen(config.port, '0.0.0.0', () => {
     console.log(`${config.hotspotName} portal listening on :${config.port}`);
     console.log(`Public URL: ${config.baseUrl}  |  Router: ${config.router.type}`);
+    if (config.relay.inProcess) {
+      console.log('Router relay: running in this process (set RELAY_IN_PROCESS=false to run relay.js separately)');
+    } else {
+      console.log('Router relay: disabled here; run `npm run relay` on the router network.');
+    }
     if (config.admin.password) {
       console.log(`Admin dashboard: ${config.baseUrl}/admin (user: ${config.admin.user})`);
       if (config.admin.password.length < 12) console.warn('WARNING: ADMIN_PASSWORD is shorter than 12 characters.');
@@ -639,9 +653,12 @@ function start() {
     }
   });
 
+  const stopRelay = config.relay.inProcess ? startWorker({ pollMs: config.relay.pollMs }) : null;
+
   const shutdown = () => {
-    server.close(() => {
-      db.close();
+    if (stopRelay) stopRelay();
+    server.close(async () => {
+      await closeDatabase();
       process.exit(0);
     });
   };

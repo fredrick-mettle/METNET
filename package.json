@@ -1,22 +1,28 @@
 {
   "name": "metnet-hotspot-portal",
   "version": "1.0.0",
-  "description": "Starlink community Wi-Fi hotspot captive portal with Paystack Mobile Money and MikroTik/Omada authorization",
+  "description": "Starlink community Wi-Fi hotspot captive portal: Paystack Mobile Money, Supabase Postgres, MikroTik/Omada relay",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test tests/*.test.js"
+    "relay": "node relay.js",
+    "db:migrate": "node db/migrate.js",
+    "test": "node --test tests/*.test.js",
+    "db:local": "node scripts/local-postgres.js"
   },
   "engines": {
     "node": ">=18.17.0"
   },
   "dependencies": {
-    "better-sqlite3": "11.10.0",
     "dotenv": "16.6.1",
     "express": "4.21.2",
-    "express-rate-limit": "7.5.1",
-    "node-routeros": "1.6.9"
+    "node-routeros": "1.6.9",
+    "pg": "8.13.1"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
+    "@electric-sql/pglite-socket": "0.3.5"
+  }
 }

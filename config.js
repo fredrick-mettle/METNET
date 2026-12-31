@@ -31,8 +31,20 @@ const config = {
   port: int('PORT', 3000),
   baseUrl: str('BASE_URL', 'http://localhost:3000').replace(/\/+$/, ''),
   hotspotName: str('HOTSPOT_NAME', 'METNET Community Wi-Fi'),
-  dbPath: str('DB_PATH', './data/hotspot.db'),
   defaultCustomerEmail: str('DEFAULT_CUSTOMER_EMAIL', 'customer@example.com'),
+
+  database: {
+    // Supabase: Settings → Database → Connection string → Transaction pooler (port 6543).
+    url: str('DATABASE_URL'),
+    ssl: bool('DATABASE_SSL', true),
+    poolMax: int('DATABASE_POOL_MAX', 5),
+  },
+
+  relay: {
+    // Runs the router worker inside the web process. Turn off on Vercel and run relay.js on-site.
+    inProcess: bool('RELAY_IN_PROCESS', true),
+    pollMs: int('RELAY_POLL_MS', 3000),
+  },
 
   admin: {
     user: str('ADMIN_USER', 'admin'),
@@ -78,6 +90,9 @@ function validateConfig(c = config) {
   }
   if (!c.paystack.publicKey || c.paystack.publicKey.includes('replace_me')) {
     problems.push('PAYSTACK_PUBLIC_KEY is missing or still a placeholder');
+  }
+  if (!c.database.url || c.database.url.includes('[YOUR-PASSWORD]')) {
+    problems.push('DATABASE_URL is missing or still a placeholder');
   }
   if (!/^https?:\/\//.test(c.baseUrl)) problems.push('BASE_URL must start with http:// or https://');
   if (!VALID_ROUTER_TYPES.includes(c.router.type)) {
